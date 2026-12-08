@@ -7,10 +7,7 @@ on:
         description: "Send a 'watcher is running' test notification"
         type: boolean
         default: true
-  schedule:
-    # Hourly. Each run keeps checking for ~5h40m; the concurrency group below
-    # keeps exactly one run going and one queued, so checks never stop.
-    - cron: "17 * * * *"
+  # Schedule removed: District blocks GitHub-hosted runners (HTTP 403).
 
 concurrency:
   group: sangam-watch

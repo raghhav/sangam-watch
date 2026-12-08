@@ -14,7 +14,8 @@ window.__pickSeats = function (nSeats, nRows, clickIt) {
     const r = s.getBoundingClientRect();
     return {
       el: s, x: r.left + r.width / 2, y: Math.round(r.top + r.height / 2), w: r.width,
-      kind: s.classList.contains('available') ? 'O' : (/__blank/.test(s.className) ? '_' : 'x'),
+      kind: /__active/.test(s.className) || /^selected/i.test(s.getAttribute('aria-label') || '') ? 'S'
+          : s.classList.contains('available') ? 'O' : (/__blank/.test(s.className) ? '_' : 'x'),
       label: s.getAttribute('aria-label') || ''
     };
   }).filter(c => c.w > 0);

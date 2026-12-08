@@ -254,7 +254,8 @@ window.__pickSeats = function (nSeats, nRows, clickIt) {
     const r = s.getBoundingClientRect();
     return {
       el: s, x: r.left + r.width / 2, y: Math.round(r.top + r.height / 2), w: r.width,
-      kind: s.classList.contains('available') ? 'O' : (/__blank/.test(s.className) ? '_' : 'x'),
+      kind: /__active/.test(s.className) || /^selected/i.test(s.getAttribute('aria-label') || '') ? 'S'
+          : s.classList.contains('available') ? 'O' : (/__blank/.test(s.className) ? '_' : 'x'),
       label: s.getAttribute('aria-label') || ''
     };
   }).filter(c => c.w > 0);
@@ -328,6 +329,8 @@ if (body.includes('booking is now closed') || body.includes('facing issues')) re
 const buttons = [...document.querySelectorAll('button, [role=button], a')].filter(vis);
 const notPay = b => !/pay/i.test(txt(b));
 // food & drinks sheet
+const cont = buttons.find(b => /^continue booking$/i.test(txt(b)));
+if (cont) { cont.click(); return 'continued'; }
 const skip = buttons.find(b => /^skip$/i.test(txt(b)));
 if (skip) { skip.click(); return 'skipped-food'; }
 // terms & conditions box: tick any unticked box inside it, then accept
@@ -341,6 +344,23 @@ if (dlg) {
   return 'terms-no-button';
 }
 return 'waiting';
+"""
+
+POPUP_JS = r"""
+// Close District info popups (e.g. 'Introducing Best Seats') by pressing their continue/close button.
+// Never touches 'booking closed', terms, or anything with 'pay'.
+const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+const txt = e => (e.innerText || e.textContent || '').trim();
+const btn = [...document.querySelectorAll('button, [role=button]')].filter(vis)
+  .find(b => /^(continue booking|got it|not now|maybe later)$/i.test(txt(b)));
+if (btn) { btn.click(); return txt(btn); }
+return null;
+"""
+
+SELECTED_JS = r"""
+const a = document.querySelectorAll('span[class*="__active"], span[aria-label^="selected" i]').length;
+const m = /Selected\s*(\d+)\s*Seats?/i.exec(document.body.innerText);
+return Math.max(a, m ? +m[1] : 0);
 """
 
 PREFERENCE = ["sathyam", "palazzo", "vr mall"]   # which show to hold first
@@ -466,6 +486,7 @@ class Booker:
         if not state:
             return f"{short_cinema(cinema)} {t}: seat map didn't load"
 
+        self.dismiss_popups(3)
         res = d.execute_script(SEAT_PICKER_JS + "\nreturn window.__pickSeats(arguments[0], arguments[1], true);",
                                self.seats, self.rows) or {}
         if res.get("error"):
@@ -474,12 +495,31 @@ class Booker:
             return (f"{short_cinema(cinema)} {t}: no {self.seats} seats together in the back rows "
                     f"(tab left open so you can choose)")
         time.sleep(1)
-        n_sel = d.execute_script("return document.querySelectorAll('span[class*=\"__active\"]').length")
+        self.dismiss_popups(3)          # e.g. 'Introducing Best Seats' after clicking a best seat
+        n_sel = self._wait(lambda: d.execute_script(SELECTED_JS) >= self.seats and self.seats, 4) \
+            or d.execute_script(SELECTED_JS)
         pk = res["picked"]
         cols = ", ".join(re.sub(r".*column (\d+).*", r"\1", x) for x in pk["seats"])
         note = "" if n_sel == self.seats else f" (check: {n_sel} selected on page)"
         self.last_ok = (n_sel == self.seats)
         return f"{short_cinema(cinema)} {t}: picked {pk['cls']} row {pk['row'].rstrip('.')} seats {cols}{note}"
+
+    def dismiss_popups(self, seconds):
+        end = time.time() + seconds
+        closed_any = False
+        while time.time() < end:
+            try:
+                hit = self.driver.execute_script(POPUP_JS)
+            except Exception:
+                hit = None
+            if hit:
+                print(f"  (closed popup: {hit})", flush=True)
+                closed_any = True
+                time.sleep(0.8)
+                continue
+            if closed_any or time.time() > end - seconds + 1.0:
+                break
+            time.sleep(0.3)
 
     def proceed_to_review(self):
         """Press Proceed, skip food, accept terms if asked, stop at 'Review your booking'."""
@@ -505,7 +545,7 @@ class Booker:
                 return "District asked you to log in - run --login again"
             if st == "closed":
                 return "District says booking closed/unavailable"
-            if st in ("skipped-food", "accepted-terms"):
+            if st in ("skipped-food", "accepted-terms", "continued"):
                 last = st
                 time.sleep(1.0)
                 continue

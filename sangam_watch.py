@@ -26,6 +26,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from datetime import datetime, timedelta, timezone
@@ -116,6 +117,50 @@ def push(title, message, url=None, priority="urgent", tags="rotating_light"):
         print(f"(ntfy push failed: {e})")
 
 
+PUSHOVER_USER = os.environ.get("PUSHOVER_USER", "").strip()
+PUSHOVER_TOKEN = os.environ.get("PUSHOVER_TOKEN", "").strip()
+CALLMEBOT_USER = os.environ.get("CALLMEBOT_USER", "").strip()  # Telegram @username
+
+
+def pushover_emergency(title, message, url):
+    """Pushover emergency alert: rings every 30 s until you tap Acknowledge."""
+    if not (PUSHOVER_USER and PUSHOVER_TOKEN):
+        return
+    body = urllib.parse.urlencode({
+        "token": PUSHOVER_TOKEN, "user": PUSHOVER_USER,
+        "title": title, "message": message,
+        "priority": 2, "retry": 30, "expire": 1800,
+        "url": url, "url_title": "Book now", "sound": "persistent",
+    }).encode()
+    try:
+        urllib.request.urlopen(
+            urllib.request.Request("https://api.pushover.net/1/messages.json", data=body),
+            timeout=10).read()
+    except Exception as e:
+        print(f"(pushover failed: {e})")
+
+
+def telegram_call(text):
+    """Free Telegram voice call via CallMeBot that reads the message aloud."""
+    if not CALLMEBOT_USER:
+        return
+    q = urllib.parse.urlencode({"user": CALLMEBOT_USER, "text": text,
+                                "lang": "en-GB-Standard-B", "rpt": 3})
+    try:
+        urllib.request.urlopen(f"https://api.callmebot.com/start.php?{q}", timeout=30).read()
+    except Exception as e:
+        print(f"(telegram call failed: {e})")
+
+
+def big_alert(title, message, url):
+    """Everything loud at once: Pushover emergency, Telegram call, ntfy pushes."""
+    pushover_emergency(title, message, url)
+    telegram_call("Sangam nine twenty five show is open. Book now.")
+    for _ in range(3):
+        push(title, message, url)
+        time.sleep(2)
+
+
 def local_alert(title, message, url):
     if IN_CLOUD:
         return
@@ -150,7 +195,9 @@ def main():
                    help='screen name filter: sangam / padmam / lounge, or "" for any (default sangam)')
     p.add_argument("--interval", type=float, default=1.0, help="seconds between checks (default 1)")
     p.add_argument("--max-minutes", type=float, default=0, help="stop after this many minutes (0 = never)")
-    p.add_argument("--test-push", action="store_true", help="send a test notification at start")
+    p.add_argument("--test-push", action="store_true", help="send a quiet test notification at start")
+    p.add_argument("--test-alarm", action="store_true",
+                   help="fire the full loud alert once at start (Pushover, Telegram call, ntfy)")
     args = p.parse_args()
 
     booking_url = f"{CINEMA_PAGE}?fromdate={args.date}"
@@ -192,6 +239,8 @@ def main():
                 push("Sangam watcher is running",
                      f"Checking every {args.interval:g}s. Right now: {status}",
                      booking_url, priority="default", tags="eyes")
+            if first_ok and args.test_alarm:
+                big_alert("TEST - Sangam alarm", "This is a test of the loud alert.", booking_url)
             first_ok = False
 
             state = tuple((s.get("sid"), s.get("avail")) for s in shows)
@@ -208,9 +257,7 @@ def main():
             if new_open:
                 msg = "; ".join(describe(s) for s in new_open)
                 print(f"\n[{stamp}] *** BOOKING OPEN *** {msg}\n -> {booking_url}\n", flush=True)
-                for _ in range(3):  # a few pushes so it's hard to miss
-                    push("SANGAM 9:25 SHOW IS OPEN - BOOK NOW", msg, booking_url)
-                    time.sleep(2)
+                big_alert("SANGAM 9:25 SHOW IS OPEN - BOOK NOW", msg, booking_url)
                 local_alert("Sangam show OPEN!", msg[:200], booking_url)
                 alerted.update(s.get("sid") for s in new_open)
                 if IN_CLOUD:

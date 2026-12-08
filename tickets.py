@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""
+Watch District (Chennai) for Avengers: Doomsday shows that open up.
+
+Default: every PVR in Chennai, morning shows (before 12:00) on 17 Dec 2026,
+all languages. It alerts when a matching show gets seats on sale that it
+didn't have before: a new show added, or seats released on a full one.
+
+Examples:
+    python tickets.py                                   # all PVRs, morning, 17 Dec
+    python tickets.py --cinema pvr,inox                 # PVR and INOX
+    python tickets.py --cinema sangam --time 09:25 --screen sangam
+    python tickets.py --lang tamil --before 10:30
+    python tickets.py --test-alarm                      # fire the loud alert once to test
+
+Alerts (each one turns on only if its setting is filled in below or set
+as an environment variable):
+    NTFY_TOPIC                    ntfy push to your phone
+    PUSHOVER_USER, PUSHOVER_TOKEN Pushover emergency alarm (rings until acknowledged)
+    CALLMEBOT_USER                Telegram voice call (your @username)
+Plus a beep, desktop notification and the booking page on this computer.
+
+Only needs Python 3 (no extra packages).
+"""
+
+import argparse
+import json
+import os
+import platform
+import random
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from datetime import datetime, timedelta, timezone
+
+# ---- Your alert settings (environment variables override these) -------------
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
+PUSHOVER_USER = os.environ.get("PUSHOVER_USER", "").strip()
+PUSHOVER_TOKEN = os.environ.get("PUSHOVER_TOKEN", "").strip()
+CALLMEBOT_USER = os.environ.get("CALLMEBOT_USER", "").strip()
+# -----------------------------------------------------------------------------
+
+IST = timezone(timedelta(hours=5, minutes=30))
+MOVIE_ID = 176735
+MOVIE_PAGE = "https://www.district.in/movies/avengers-doomsday-movie-tickets-in-chennai-MV176735"
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml",
+    "Accept-Language": "en-IN,en;q=0.9",
+    "Cache-Control": "no-cache",
+}
+NEXT_DATA_RE = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.DOTALL)
+IN_CLOUD = bool(os.environ.get("GITHUB_ACTIONS"))
+
+
+def now_ist():
+    return datetime.now(IST)
+
+
+# ---------------------------------------------------------------- fetching ----
+
+def fetch_page(date, fmt=None):
+    params = {"fromdate": date}
+    if fmt:
+        params["frmtid"] = fmt
+    url = f"{MOVIE_PAGE}?{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(url, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        html = resp.read().decode("utf-8", errors="replace")
+    m = NEXT_DATA_RE.search(html)
+    if not m:
+        raise ValueError("page layout changed (no __NEXT_DATA__ found)")
+    return json.loads(m.group(1))["props"]["pageProps"]["data"].get("serverState") or {}
+
+
+def language_formats(state):
+    """[(language, format_id)] for this movie, e.g. [('Tamil','chjP5dFQh1'), ...]."""
+    groups = ((state.get("movieContents") or {}).get(str(MOVIE_ID)) or {}).get("languageFormatGroups") or []
+    return [(g.get("lang") or g.get("language"), g.get("fmtGrpId") or g.get("format")) for g in groups]
+
+
+def sessions_from(state):
+    """Yield (cinema_name, session) for every session on the page."""
+    for block in (state.get("movieSessions") or {}).values():
+        page = block.get("pageData") or {}
+        for c in (page.get("nearbyCinemas") or []) + (page.get("farCinemas") or []):
+            name = (c.get("cinemaInfo") or {}).get("name") or str(c.get("id"))
+            for s in c.get("sessions") or []:
+                yield name, s
+
+
+# ---------------------------------------------------------------- filtering ----
+
+def wanted(cinema, s, args):
+    if args.cinemas and not any(k in cinema.lower() for k in args.cinemas):
+        return False
+    local = str(s.get("showTimeLocal", ""))
+    if not local.startswith(args.date):
+        return False
+    hhmm = local[11:16]
+    if args.time:
+        if hhmm != args.time:
+            return False
+    elif args.before and hhmm >= args.before:
+        return False
+    if args.lang and args.lang.lower() not in str(s.get("lang", "")).lower():
+        return False
+    if args.screen and args.screen.lower() not in str(s.get("audi", "")).lower():
+        return False
+    return True
+
+
+def short_cinema(name):
+    return re.sub(r",\s*Chennai.*$", "", name).replace("HDFC Millennia ", "")
+
+
+def describe(cinema, s):
+    return (f"{short_cinema(cinema)} {s.get('showTimeText')} {s.get('lang')} "
+            f"{s.get('scrnFmt')} - {s.get('avail')}/{s.get('total')} seats")
+
+
+# ---------------------------------------------------------------- alerts ----
+
+def push(title, message, url=None, priority="urgent", tags="rotating_light"):
+    if not NTFY_TOPIC:
+        return
+    headers = {"Title": title, "Priority": priority, "Tags": tags}
+    if url:
+        headers["Click"] = url
+        headers["Actions"] = f"view, Book now, {url}"
+    try:
+        req = urllib.request.Request(f"https://ntfy.sh/{NTFY_TOPIC}",
+                                     data=message.encode("utf-8"), headers=headers, method="POST")
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception as e:
+        print(f"(ntfy push failed: {e})")
+
+
+def pushover_emergency(title, message, url):
+    if not (PUSHOVER_USER and PUSHOVER_TOKEN):
+        return
+    body = urllib.parse.urlencode({
+        "token": PUSHOVER_TOKEN, "user": PUSHOVER_USER,
+        "title": title[:250], "message": message[:1000],
+        "priority": 2, "retry": 30, "expire": 1800,
+        "url": url, "url_title": "Book now", "sound": "persistent",
+    }).encode()
+    try:
+        urllib.request.urlopen(urllib.request.Request(
+            "https://api.pushover.net/1/messages.json", data=body), timeout=10).read()
+    except Exception as e:
+        print(f"(pushover failed: {e})")
+
+
+def telegram_call(text):
+    if not CALLMEBOT_USER:
+        return
+    q = urllib.parse.urlencode({"user": CALLMEBOT_USER, "text": text,
+                                "lang": "en-GB-Standard-B", "rpt": 3})
+    try:
+        urllib.request.urlopen(f"https://api.callmebot.com/start.php?{q}", timeout=30).read()
+    except Exception as e:
+        print(f"(telegram call failed: {e})")
+
+
+def local_alert(title, message, url):
+    if IN_CLOUD:
+        return
+    print("\a", end="", flush=True)
+    try:
+        system = platform.system()
+        if system == "Windows":
+            import winsound
+            for _ in range(5):
+                winsound.Beep(1500, 300)
+                time.sleep(0.1)
+        elif system == "Darwin":
+            safe = message.replace('"', "'")[:200]
+            subprocess.Popen(["osascript", "-e",
+                              f'display notification "{safe}" with title "{title}" sound name "Glass"'])
+            subprocess.Popen(["afplay", "/System/Library/Sounds/Glass.aiff"])
+        else:
+            subprocess.Popen(["notify-send", title, message[:200]])
+    except Exception:
+        pass
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+
+
+def big_alert(title, message, url, spoken):
+    pushover_emergency(title, message, url)
+    telegram_call(spoken)
+    for _ in range(3):
+        push(title, message, url)
+        time.sleep(2)
+    local_alert(title, message, url)
+
+
+# ---------------------------------------------------------------- main ----
+
+def main():
+    p = argparse.ArgumentParser(description="Watch District for Avengers: Doomsday shows opening")
+    p.add_argument("--date", default="2026-12-17", help="show date YYYY-MM-DD (default 2026-12-17)")
+    p.add_argument("--cinema", default="pvr",
+                   help='comma-separated cinema name words, e.g. "pvr,inox" or "sangam"; "" = all (default pvr)')
+    p.add_argument("--before", default="12:00", help="only shows starting before HH:MM (default 12:00)")
+    p.add_argument("--time", default="", help="exact show time HH:MM (overrides --before)")
+    p.add_argument("--lang", default="", help="tamil / english / ... (default: all languages)")
+    p.add_argument("--screen", default="", help="screen name word, e.g. sangam / padmam / imax")
+    p.add_argument("--interval", type=float, default=2.0,
+                   help="seconds between checks (default 2; each check downloads ~1 MB per language)")
+    p.add_argument("--alert-existing", action="store_true",
+                   help="also alarm for shows that already have seats when the script starts")
+    p.add_argument("--test-alarm", action="store_true", help="fire the full loud alert once at start")
+    p.add_argument("--max-minutes", type=float, default=0, help="stop after N minutes (0 = never)")
+    args = p.parse_args()
+    args.cinemas = [c.strip().lower() for c in args.cinema.split(",") if c.strip()]
+
+    cutoff = args.time or args.before or "23:59"
+    end_at = datetime.strptime(f"{args.date} {cutoff}", "%Y-%m-%d %H:%M").replace(tzinfo=IST)
+    deadline = time.time() + args.max_minutes * 60 if args.max_minutes else None
+
+    what = (f"{args.cinema or 'all cinemas'} | {args.date} | "
+            f"{'at ' + args.time if args.time else 'before ' + args.before}"
+            f"{' | ' + args.lang if args.lang else ''}{' | screen ' + args.screen if args.screen else ''}")
+    print(f"Watching Avengers: Doomsday: {what}")
+    print(f"Checking every {args.interval:g}s. Ctrl+C to stop.\n", flush=True)
+
+    formats = []           # [(lang, fmt_id)]
+    formats_at = 0
+    seen = {}              # sid -> avail at last check
+    alerted = set()        # sids already alarmed
+    first = True
+    backoff = 0
+    errors = 0
+    warned = False
+    status_shown = False
+
+    while True:
+        if deadline and time.time() > deadline:
+            print("\nReached max runtime; exiting.")
+            return 0
+        if now_ist() > end_at:
+            print("\nThose show times have passed; nothing left to watch.")
+            return 0
+
+        stamp = now_ist().strftime("%H:%M:%S")
+        try:
+            # Refresh the list of languages every 10 minutes.
+            pages = []
+            if not formats or time.time() - formats_at > 600:
+                st = fetch_page(args.date)
+                formats = language_formats(st) or [("", None)]
+                formats_at = time.time()
+                pages.append((None, st))
+            for lang, fmt in formats:
+                if args.lang and lang and args.lang.lower() not in lang.lower():
+                    continue
+                if pages and pages[0][0] is None and fmt and fmt.lower() in json.dumps(
+                        list((pages[0][1].get("movieSessions") or {}).keys())).lower():
+                    continue  # already have this language from the first page
+                pages.append((fmt, fetch_page(args.date, fmt)))
+
+            current = {}
+            for _, st in pages:
+                for cinema, s in sessions_from(st):
+                    if wanted(cinema, s, args):
+                        current[s.get("sid")] = (cinema, s)
+
+            backoff = errors = 0
+            warned = False
+
+            newly_open = []
+            for sid, (cinema, s) in sorted(current.items(), key=lambda kv: kv[1][1].get("showTimeLocal", "")):
+                avail = s.get("avail") or 0
+                before = seen.get(sid)
+                if before != avail:
+                    if status_shown:
+                        print()
+                        status_shown = False
+                    tag = "OPEN " if avail > 0 else "full "
+                    note = "" if before is None else f" (was {before})"
+                    print(f"[{stamp}] {tag} {describe(cinema, s)}{note}")
+                was_closed = (before is None or before == 0)
+                if avail > 0 and was_closed and sid not in alerted and (not first or args.alert_existing):
+                    newly_open.append((cinema, s))
+                seen[sid] = avail
+
+            if first:
+                open_now = [(c, s) for c, s in current.values() if (s.get("avail") or 0) > 0]
+                print(f"[{stamp}] Baseline: {len(current)} matching shows, {len(open_now)} with seats now.\n",
+                      flush=True)
+                if open_now:
+                    summary = "\n".join(describe(c, s) for c, s in open_now[:15])
+                    push(f"Watcher started: {len(open_now)} matching shows have seats now",
+                         summary, f"{MOVIE_PAGE}?fromdate={args.date}", priority="default", tags="eyes")
+                if args.test_alarm:
+                    big_alert("TEST - ticket alarm", "This is a test of the loud alert.",
+                              f"{MOVIE_PAGE}?fromdate={args.date}", "This is a test of your ticket alarm.")
+                first = False
+
+            if newly_open:
+                lines = [describe(c, s) for c, s in newly_open]
+                fmt = newly_open[0][1].get("fid") or newly_open[0][1].get("mcd")
+                url = f"{MOVIE_PAGE}?{urllib.parse.urlencode({'frmtid': fmt, 'fromdate': args.date})}"
+                title = f"SEATS OPEN: {short_cinema(newly_open[0][0])} {newly_open[0][1].get('showTimeText')}"
+                if len(newly_open) > 1:
+                    title += f" +{len(newly_open) - 1} more"
+                print(f"\n[{stamp}] *** BOOKING OPEN ***\n  " + "\n  ".join(lines) + f"\n  -> {url}\n", flush=True)
+                big_alert(title, "\n".join(lines), url,
+                          f"Tickets open at {short_cinema(newly_open[0][0])}. Book now.")
+                alerted.update(s.get("sid") for _, s in newly_open)
+            elif not first:
+                print(f"[{stamp}] watching {len(current)} shows, no new openings", end="\r", flush=True)
+                status_shown = True
+
+        except urllib.error.HTTPError as e:
+            status_shown = False
+            errors += 1
+            backoff = min(60, max(5, backoff * 2))
+            print(f"\n[{stamp}] District returned HTTP {e.code} (temporary); retrying in {backoff}s", flush=True)
+            time.sleep(backoff)
+        except Exception as e:
+            errors += 1
+            backoff = min(30, max(2, backoff * 2))
+            print(f"\n[{stamp}] error: {e}; retrying in {backoff}s", flush=True)
+            time.sleep(backoff)
+
+        if errors >= 10 and not warned:
+            push("Ticket watcher can't reach District",
+                 "10 checks in a row failed. It keeps retrying, but check manually for now.",
+                 MOVIE_PAGE, priority="high", tags="warning")
+            warned = True
+
+        time.sleep(args.interval + random.uniform(0, 0.3))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nStopped.")
+        sys.exit(0)

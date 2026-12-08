@@ -3,6 +3,7 @@
 #   - restarts it automatically if it crashes or is killed
 #   - keeps the Mac awake (no sleep) while this is running
 #   - stops only when tickets.py finishes normally (show times passed) or you press Ctrl+C
+#   - seat picking: run `python3 tickets.py --login` once first (sign in to District with OTP)
 #
 # Usage (from the folder with tickets.py):
 #   bash run_tickets.sh                      # same options as tickets.py, e.g.
@@ -19,6 +20,8 @@ fi
 trap 'echo; echo "Stopped by you."; exit 0' INT TERM
 
 while true; do
+  # Close a Firefox left over from a crashed run (it would lock the seat-picking profile).
+  pkill -f "district_firefox_profile" 2>/dev/null && sleep 2
   python3 -u tickets.py "$@"
   code=$?
   if [ "$code" -eq 0 ]; then

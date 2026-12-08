@@ -31,6 +31,7 @@ import random
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -174,7 +175,7 @@ def telegram_call(text):
         print(f"(telegram call failed: {e})")
 
 
-def local_alert(title, message, url):
+def local_alert(title, message, url, open_browser=True):
     if IN_CLOUD:
         return
     print("\a", end="", flush=True)
@@ -194,19 +195,268 @@ def local_alert(title, message, url):
             subprocess.Popen(["notify-send", title, message[:200]])
     except Exception:
         pass
-    try:
-        webbrowser.open(url)
-    except Exception:
-        pass
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
 
 
-def big_alert(title, message, url, spoken):
+def big_alert(title, message, url, spoken, open_browser=True):
     pushover_emergency(title, message, url)
     telegram_call(spoken)
     for _ in range(3):
         push(title, message, url)
         time.sleep(2)
-    local_alert(title, message, url)
+    local_alert(title, message, url, open_browser)
+
+
+def pushover_note(title, message, url=None):
+    """A normal (high-priority, non-repeating) Pushover message."""
+    if not (PUSHOVER_USER and PUSHOVER_TOKEN):
+        return
+    data = {"token": PUSHOVER_TOKEN, "user": PUSHOVER_USER, "title": title[:250],
+            "message": message[:1000], "priority": 1}
+    if url:
+        data.update({"url": url, "url_title": "Open"})
+    try:
+        urllib.request.urlopen(urllib.request.Request(
+            "https://api.pushover.net/1/messages.json",
+            data=urllib.parse.urlencode(data).encode()), timeout=10).read()
+    except Exception as e:
+        print(f"(pushover failed: {e})")
+
+
+# ---------------------------------------------------------------- seat picking ----
+# Uses its own Firefox window (separate profile, signed in once with
+# `python3 tickets.py --login`). When a show opens it opens that show in a new
+# tab, picks seats with the rule below and STOPS before Proceed/Pay.
+
+PROFILE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "district_firefox_profile")
+CINEMA_SLUGS = {
+    1022244: "pvr-sathyam-royapettah-chennai",
+    1022274: "pvr-palazzo-the-nexus-vijaya-mall-chennai",
+    1022304: "pvr-vr-mall-anna-nagar-chennai",
+}
+SEAT_PICKER_JS = r"""// Picks N side-by-side seats on a District seat map.
+// Rule: screen is at the bottom, so the back rows are at the top.
+//   1. Skip back rows that have no free seats at all (e.g. blocked rows A, B).
+//   2. Look at the next `nRows` rows, but never past the middle of the hall.
+//   3. In those rows, find N free seats side by side (no aisle between them).
+//   4. Prefer a pair in the middle half of the row width, then the row
+//      furthest back, then the pair closest to the centre.
+// Returns {picked:{row, cls, offCenter, seats:[labels]}, considered:[...]} and,
+// if clickIt is true, clicks those seats (selection only, no Proceed/Pay).
+window.__pickSeats = function (nSeats, nRows, clickIt) {
+  const spans = [...document.querySelectorAll(
+    'span.available, span[class*="__disable"], span[class*="__blank"]')];
+  const cells = spans.map(s => {
+    const r = s.getBoundingClientRect();
+    return {
+      el: s, x: r.left + r.width / 2, y: Math.round(r.top + r.height / 2), w: r.width,
+      kind: s.classList.contains('available') ? 'O' : (/__blank/.test(s.className) ? '_' : 'x'),
+      label: s.getAttribute('aria-label') || ''
+    };
+  }).filter(c => c.w > 0);
+  if (!cells.length) return { error: 'no seat map on this page' };
+
+  const rowsMap = new Map();
+  for (const c of cells) {
+    let key = [...rowsMap.keys()].find(k => Math.abs(k - c.y) < 6);
+    if (key === undefined) { key = c.y; rowsMap.set(key, []); }
+    rowsMap.get(key).push(c);
+  }
+  const rows = [...rowsMap.entries()].sort((a, b) => a[0] - b[0]).map(([y, cs]) => {
+    cs.sort((a, b) => a.x - b.x);
+    const lab = (cs.find(c => c.label) || {}).label || '';
+    const m = /row ([^,]+),/.exec(lab), cm = /class ([^,]+),/.exec(lab);
+    return { y, cells: cs, row: m ? m[1].trim() : '?', cls: cm ? cm[1].trim() : '' };
+  }).filter(r => r.cells.some(c => c.kind !== '_'));
+  if (!rows.length) return { error: 'no seat rows found' };
+
+  const seats = cells.filter(c => c.kind !== '_');
+  const minX = Math.min(...seats.map(c => c.x)), maxX = Math.max(...seats.map(c => c.x));
+  const center = (minX + maxX) / 2, half = (maxX - minX) / 2 || 1;
+  const midY = (rows[0].y + rows[rows.length - 1].y) / 2;
+
+  let i = 0;
+  while (i < rows.length && !rows[i].cells.some(c => c.kind === 'O')) i++;
+  const cand = rows.slice(i, i + nRows);
+
+  const pitchOf = r => {
+    const xs = r.cells.filter(c => c.kind !== '_').map(c => c.x), d = [];
+    for (let k = 1; k < xs.length; k++) d.push(xs[k] - xs[k - 1]);
+    d.sort((a, b) => a - b);
+    return d[Math.floor(d.length / 2)] || 30;
+  };
+
+  let best = null;
+  cand.forEach((r, ri) => {
+    if (r.y > midY) return;                      // front half of the hall: too close to the screen
+    const p = pitchOf(r), cs = r.cells;
+    for (let k = 0; k + nSeats <= cs.length; k++) {
+      const grp = cs.slice(k, k + nSeats);
+      if (!grp.every(c => c.kind === 'O')) continue;
+      let together = true;
+      for (let j = 1; j < grp.length; j++) if (grp[j].x - grp[j - 1].x > p * 1.5) together = false;
+      if (!together) continue;
+      const gx = grp.reduce((s, c) => s + c.x, 0) / grp.length;
+      const off = Math.abs(gx - center) / half;
+      const score = (off <= 0.5 ? 0 : 1000) + ri * 10 + off;
+      if (!best || score < best.score) best = {
+        score, row: r.row, cls: r.cls, off: +off.toFixed(2),
+        seats: grp.map(c => c.label.replace(/\s+/g, ' ').trim()), els: grp.map(c => c.el)
+      };
+    }
+  });
+
+  const considered = cand.map(r => `${r.cls} ${r.row}: ` + r.cells.map(c => c.kind).join(''));
+  if (!best) return { picked: null, considered };
+  if (clickIt) best.els.forEach(e => { e.scrollIntoView({ block: 'center' }); e.click(); });
+  return { picked: { row: best.row, cls: best.cls, offCenter: best.off, seats: best.seats }, considered };
+};
+"""
+
+
+def cinema_url(cid, date):
+    slug = CINEMA_SLUGS.get(int(cid), "cinema")
+    return f"https://www.district.in/movies/{slug}-CD{cid}?fromdate={date}"
+
+
+class Booker:
+    def __init__(self, seats=2, rows=5):
+        self.seats, self.rows, self.driver = seats, rows, None
+
+    def start(self):
+        from selenium import webdriver
+        from selenium.webdriver.firefox.options import Options
+        os.makedirs(PROFILE_DIR, exist_ok=True)
+        opts = Options()
+        opts.add_argument("-profile")
+        opts.add_argument(PROFILE_DIR)
+        self.driver = webdriver.Firefox(options=opts)
+        self.driver.set_window_size(1100, 1000)
+        self.driver.get("https://www.district.in/movies/")
+        return self
+
+    def alive(self):
+        try:
+            return self.driver is not None and bool(self.driver.window_handles)
+        except Exception:
+            return False
+
+    def ensure(self):
+        if not self.alive():
+            try:
+                if self.driver:
+                    self.driver.quit()
+            except Exception:
+                pass
+            self.start()
+
+    def _wait(self, cond, timeout):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                v = cond()
+                if v:
+                    return v
+            except Exception:
+                pass
+            time.sleep(0.25)
+        return None
+
+    def open_and_pick(self, cinema, s):
+        """Open one show in a new tab and pick seats. Returns a short text result."""
+        from selenium.webdriver.common.by import By
+        self.ensure()
+        d = self.driver
+        d.switch_to.new_window("tab")
+        date = s.get("showDate")
+        sid = str(s.get("sid"))
+        t = s.get("showTimeText")
+        d.get(cinema_url(s.get("cid"), date))
+
+        xpath = f"//*[not(*) and normalize-space(text())='{t}']"
+        if not self._wait(lambda: d.find_elements(By.XPATH, xpath), 15):
+            return f"{short_cinema(cinema)} {t}: couldn't find the showtime on the cinema page"
+
+        # The same time can appear for Tamil and English: try each until the
+        # seat page is the exact show we want (its session id is in the URL).
+        opened = False
+        for idx in range(len(d.find_elements(By.XPATH, xpath))):
+            els = d.find_elements(By.XPATH, xpath)
+            if idx >= len(els):
+                break
+            try:
+                d.execute_script("arguments[0].scrollIntoView({block:'center'});", els[idx])
+                els[idx].click()
+            except Exception:
+                d.execute_script("arguments[0].click();", els[idx])
+            if self._wait(lambda: "seat-layout" in d.current_url, 10):
+                if sid in urllib.parse.unquote(d.current_url):
+                    opened = True
+                    break
+                d.back()
+                self._wait(lambda: d.find_elements(By.XPATH, xpath), 10)
+        if not opened:
+            return f"{short_cinema(cinema)} {t}: couldn't open this show's seat map"
+
+        def seat_map_state():
+            n = d.execute_script(
+                "return document.querySelectorAll('span.available, span[class*=\"__disable\"]').length")
+            if n:
+                return "map"
+            text = (d.execute_script("return document.body.innerText") or "").lower()
+            if "booking is now closed" in text or "facing issues" in text:
+                return "closed"
+            return None
+        state = self._wait(seat_map_state, 20)
+        if state == "closed":
+            return f"{short_cinema(cinema)} {t}: District says booking is closed/unavailable right now"
+        if not state:
+            return f"{short_cinema(cinema)} {t}: seat map didn't load"
+
+        res = d.execute_script(SEAT_PICKER_JS + "\nreturn window.__pickSeats(arguments[0], arguments[1], true);",
+                               self.seats, self.rows) or {}
+        if res.get("error"):
+            return f"{short_cinema(cinema)} {t}: {res['error']}"
+        if not res.get("picked"):
+            return (f"{short_cinema(cinema)} {t}: no {self.seats} seats together in the back rows "
+                    f"(tab left open so you can choose)")
+        time.sleep(1)
+        n_sel = d.execute_script("return document.querySelectorAll('span[class*=\"__active\"]').length")
+        pk = res["picked"]
+        cols = ", ".join(re.sub(r".*column (\d+).*", r"\1", x) for x in pk["seats"])
+        note = "" if n_sel == self.seats else f" (check: {n_sel} selected on page)"
+        return f"{short_cinema(cinema)} {t}: picked {pk['cls']} row {pk['row'].rstrip('.')} seats {cols}{note}"
+
+    def bring_to_front(self):
+        if platform.system() == "Darwin":
+            subprocess.Popen(["osascript", "-e", 'tell application "Firefox" to activate'])
+
+
+def login_flow():
+    b = Booker().start()
+    b.driver.get("https://www.district.in/")
+    print("\nA Firefox window opened. Sign in to District there (phone number + OTP).")
+    input("When you're signed in, come back here and press Enter... ")
+    try:
+        b.driver.quit()
+    except Exception:
+        pass
+    print("Saved. The script will reuse this sign-in.")
+
+
+def try_pick_flow(booker):
+    """Open one show that's on sale right now and pick seats, to test everything end to end."""
+    test = [("PVR Sathyam", {"cid": 1022244, "showDate": "2026-12-20", "showTimeText": "09:05 AM",
+                             "sid": "30429"})]
+    for cinema, s in test:
+        print("Test:", booker.open_and_pick(cinema, s))
+    booker.bring_to_front()
+    print("\nLook at the Firefox window: 2 seats should be selected. DON'T press Proceed.")
+    input("Press Enter here to close the test (unselect the seats in Firefox if you like)... ")
 
 
 # ---------------------------------------------------------------- main ----
@@ -231,7 +481,41 @@ def main():
     p.add_argument("--max-minutes", type=float, default=0, help="stop after N minutes (0 = never)")
     p.add_argument("--state", default="tickets_state.json",
                    help="file that remembers seat counts across restarts (default tickets_state.json)")
+    p.add_argument("--login", action="store_true",
+                   help="open the script's Firefox so you can sign in to District once, then exit")
+    p.add_argument("--try-pick", action="store_true",
+                   help="test seat picking on a show that's on sale now (20 Dec Sathyam 9:05 AM), then exit")
+    p.add_argument("--no-pick", action="store_true", help="only alert; don't open Firefox or pick seats")
+    p.add_argument("--seats", type=int, default=2, help="how many seats together (default 2)")
+    p.add_argument("--rows", type=int, default=5,
+                   help="how many back rows to look in, after skipping blocked ones (default 5)")
     args = p.parse_args()
+
+    if args.login:
+        login_flow()
+        return 0
+    booker = None
+    if not args.no_pick:
+        if not os.path.isdir(PROFILE_DIR):
+            print("Seat picking is off: run `python3 tickets.py --login` once first.\n")
+        else:
+            try:
+                booker = Booker(args.seats, args.rows).start()
+                print("Firefox is ready for seat picking (leave that window open).")
+            except Exception as e:
+                print(f"Seat picking is off: couldn't start Firefox ({e}).\n"
+                      "Install with: pip3 install selenium\n")
+                booker = None
+    if args.try_pick:
+        if not booker:
+            print("Can't test: seat picking isn't available (see above).")
+            return 1
+        try_pick_flow(booker)
+        try:
+            booker.driver.quit()
+        except Exception:
+            pass
+        return 0
     args.cinemas = [c.strip().lower() for c in args.cinema.split(",") if c.strip()]
     args.dates = sorted(d.strip() for d in args.date.split(",") if d.strip())
 
@@ -356,9 +640,25 @@ def main():
                 if len(newly_open) > 1:
                     title += f" +{len(newly_open) - 1} more"
                 print(f"\n[{stamp}] *** BOOKING OPEN ***\n  " + "\n  ".join(lines) + f"\n  -> {url}\n", flush=True)
-                big_alert(title, "\n".join(lines), url,
-                          f"Tickets open at {short_cinema(newly_open[0][0])}. Book now.")
+                alarm = threading.Thread(target=big_alert, daemon=True, args=(
+                    title, "\n".join(lines), url,
+                    f"Tickets open at {short_cinema(newly_open[0][0])}. Book now.", booker is None))
+                alarm.start()
                 alerted.update(s.get("sid") for _, s in newly_open)
+                if booker:
+                    results = []
+                    for cinema, sess in newly_open:
+                        try:
+                            r = booker.open_and_pick(cinema, sess)
+                        except Exception as e:
+                            r = f"{short_cinema(cinema)} {sess.get('showTimeText')}: seat picking failed ({e})"
+                        print("  " + r, flush=True)
+                        results.append(r)
+                    booker.bring_to_front()
+                    msg = "\n".join(results) + "\n\nGo to your Mac's Firefox, check the seats and press Proceed."
+                    pushover_note("Seats picked - press Proceed on your Mac", msg)
+                    push("Seats picked - press Proceed on your Mac", msg, priority="high", tags="seat")
+                alarm.join(timeout=60)
             elif not first:
                 print(f"[{stamp}] watching {len(current)} shows, no new openings", end="\r", flush=True)
                 status_shown = True

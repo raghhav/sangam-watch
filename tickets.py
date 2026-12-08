@@ -229,6 +229,8 @@ def main():
                    help="also alarm for shows that already have seats when the script starts")
     p.add_argument("--test-alarm", action="store_true", help="fire the full loud alert once at start")
     p.add_argument("--max-minutes", type=float, default=0, help="stop after N minutes (0 = never)")
+    p.add_argument("--state", default="tickets_state.json",
+                   help="file that remembers seat counts across restarts (default tickets_state.json)")
     args = p.parse_args()
     args.cinemas = [c.strip().lower() for c in args.cinema.split(",") if c.strip()]
     args.dates = sorted(d.strip() for d in args.date.split(",") if d.strip())
@@ -249,6 +251,24 @@ def main():
     seen = {}              # sid -> avail at last check
     alerted = set()        # sids already alarmed
     first = True
+
+    # Pick up where a previous run left off (e.g. after an automatic restart),
+    # so a show that opened while the script was down still sets off the alarm.
+    signature = json.dumps([args.cinemas, args.dates, args.time, args.before,
+                            args.lang, args.screen, args.format])
+    try:
+        with open(args.state) as f:
+            saved = json.load(f)
+        if saved.get("signature") == signature and time.time() - saved.get("saved_at", 0) < 6 * 3600:
+            seen = {k: v for k, v in saved.get("seen", {}).items()}
+            alerted = set(saved.get("alerted", []))
+            first = False
+            print(f"Resuming from {args.state}: remembering {len(seen)} shows, "
+                  f"{len(alerted)} already alarmed.\n", flush=True)
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print(f"(couldn't read {args.state}: {e}; starting fresh)")
     backoff = 0
     errors = 0
     warned = False
@@ -319,6 +339,14 @@ def main():
                     big_alert("TEST - ticket alarm", "This is a test of the loud alert.",
                               f"{MOVIE_PAGE}?fromdate={args.dates[0]}", "This is a test of your ticket alarm.")
                 first = False
+
+            try:
+                with open(args.state + ".tmp", "w") as f:
+                    json.dump({"signature": signature, "saved_at": time.time(), "seen": seen,
+                               "alerted": sorted(alerted | {s.get("sid") for _, s in newly_open})}, f)
+                os.replace(args.state + ".tmp", args.state)
+            except Exception as e:
+                print(f"(couldn't save state: {e})")
 
             if newly_open:
                 lines = [describe(c, s) for c, s in newly_open]

@@ -530,10 +530,10 @@ def login_flow():
     print("Saved. The script will reuse this sign-in.")
 
 
-def try_pick_flow(booker):
-    """Open one show that's on sale right now and pick seats, to test everything end to end."""
-    test = [("PVR Sathyam", {"cid": 1022244, "showDate": "2026-12-20", "showTimeText": "09:05 AM",
-                             "sid": "30429"})]
+def try_pick_flow(booker, show):
+    """Open one show that's on sale right now and pick seats (no Proceed), to test end to end."""
+    cid, date, tm, sid = [x.strip() for x in show.split(",")]
+    test = [("Test show", {"cid": int(cid), "showDate": date, "showTimeText": tm, "sid": sid})]
     for cinema, s in test:
         print("Test:", booker.open_and_pick(cinema, s))
     booker.bring_to_front()
@@ -566,7 +566,9 @@ def main():
     p.add_argument("--login", action="store_true",
                    help="open the script's Firefox so you can sign in to District once, then exit")
     p.add_argument("--try-pick", action="store_true",
-                   help="test seat picking on a show that's on sale now (20 Dec Sathyam 9:05 AM), then exit")
+                   help="test seat picking on a show that's on sale now (see --try-show), then exit")
+    p.add_argument("--try-show", default="1022244,2026-12-20,11:00 PM,30433",
+                   help='show for --try-pick: "cinemaId,date,time,sessionId" (default: Sathyam 20 Dec 11:00 PM)')
     p.add_argument("--no-pick", action="store_true", help="only alert; don't open Firefox or pick seats")
     p.add_argument("--seats", type=int, default=2, help="how many seats together (default 2)")
     p.add_argument("--no-hold", action="store_true",
@@ -594,7 +596,7 @@ def main():
         if not booker:
             print("Can't test: seat picking isn't available (see above).")
             return 1
-        try_pick_flow(booker)
+        try_pick_flow(booker, args.try_show)
         try:
             booker.driver.quit()
         except Exception:

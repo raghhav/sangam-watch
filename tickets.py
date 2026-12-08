@@ -2,16 +2,16 @@
 """
 Watch District (Chennai) for Avengers: Doomsday shows that open up.
 
-Default: every PVR in Chennai, morning shows (before 12:00) on 17 Dec 2026,
-all languages. It alerts when a matching show gets seats on sale that it
-didn't have before: a new show added, or seats released on a full one.
+Default: PVR Sathyam, PVR Palazzo and PVR VR Mall, English, MS Infinity
+Vision 3D, morning shows (before 12:00) on 17 Dec 2026. It alerts when a
+matching show gets seats on sale that it didn't have before: a new show
+added, or seats released on a full one.
 
 Examples:
-    python tickets.py                                   # all PVRs, morning, 17 Dec
-    python tickets.py --cinema pvr,inox                 # PVR and INOX
-    python tickets.py --cinema sangam --time 09:25 --screen sangam
-    python tickets.py --lang tamil --before 10:30
-    python tickets.py --test-alarm                      # fire the loud alert once to test
+    python tickets.py                                    # the default above
+    python tickets.py --date 2026-12-17,2026-12-19,2026-12-20
+    python tickets.py --cinema pvr --format "" --lang "" # every PVR, any format/language
+    python tickets.py --test-alarm                       # fire the loud alert once to test
 
 Alerts (each one turns on only if its setting is filled in below or set
 as an environment variable):
@@ -103,7 +103,7 @@ def wanted(cinema, s, args):
     if args.cinemas and not any(k in cinema.lower() for k in args.cinemas):
         return False
     local = str(s.get("showTimeLocal", ""))
-    if not local.startswith(args.date):
+    if local[:10] not in args.dates:
         return False
     hhmm = local[11:16]
     if args.time:
@@ -115,6 +115,8 @@ def wanted(cinema, s, args):
         return False
     if args.screen and args.screen.lower() not in str(s.get("audi", "")).lower():
         return False
+    if args.format and args.format.lower() not in str(s.get("scrnFmt", "")).lower():
+        return False
     return True
 
 
@@ -123,8 +125,9 @@ def short_cinema(name):
 
 
 def describe(cinema, s):
-    return (f"{short_cinema(cinema)} {s.get('showTimeText')} {s.get('lang')} "
-            f"{s.get('scrnFmt')} - {s.get('avail')}/{s.get('total')} seats")
+    day = str(s.get("showDate", ""))[-2:]
+    return (f"{short_cinema(cinema)} {day} Dec {s.get('showTimeText')} {s.get('lang')} "
+            f"{s.get('scrnFmt')} @ {s.get('audi')} - {s.get('avail')}/{s.get('total')} seats")
 
 
 # ---------------------------------------------------------------- alerts ----
@@ -210,12 +213,15 @@ def big_alert(title, message, url, spoken):
 
 def main():
     p = argparse.ArgumentParser(description="Watch District for Avengers: Doomsday shows opening")
-    p.add_argument("--date", default="2026-12-17", help="show date YYYY-MM-DD (default 2026-12-17)")
-    p.add_argument("--cinema", default="pvr",
-                   help='comma-separated cinema name words, e.g. "pvr,inox" or "sangam"; "" = all (default pvr)')
+    p.add_argument("--date", default="2026-12-17",
+                   help="show date(s) YYYY-MM-DD, comma-separated (default 2026-12-17)")
+    p.add_argument("--cinema", default="sathyam,palazzo,vr mall",
+                   help='comma-separated cinema name words; "" = all (default "sathyam,palazzo,vr mall")')
     p.add_argument("--before", default="12:00", help="only shows starting before HH:MM (default 12:00)")
     p.add_argument("--time", default="", help="exact show time HH:MM (overrides --before)")
-    p.add_argument("--lang", default="", help="tamil / english / ... (default: all languages)")
+    p.add_argument("--lang", default="english", help='english / tamil / "" for all (default english)')
+    p.add_argument("--format", default="infinity",
+                   help='screen format word, e.g. "infinity", "imax", "3d"; "" = any (default infinity)')
     p.add_argument("--screen", default="", help="screen name word, e.g. sangam / padmam / imax")
     p.add_argument("--interval", type=float, default=2.0,
                    help="seconds between checks (default 2; each check downloads ~1 MB per language)")
@@ -225,14 +231,16 @@ def main():
     p.add_argument("--max-minutes", type=float, default=0, help="stop after N minutes (0 = never)")
     args = p.parse_args()
     args.cinemas = [c.strip().lower() for c in args.cinema.split(",") if c.strip()]
+    args.dates = sorted(d.strip() for d in args.date.split(",") if d.strip())
 
     cutoff = args.time or args.before or "23:59"
-    end_at = datetime.strptime(f"{args.date} {cutoff}", "%Y-%m-%d %H:%M").replace(tzinfo=IST)
+    end_at = datetime.strptime(f"{args.dates[-1]} {cutoff}", "%Y-%m-%d %H:%M").replace(tzinfo=IST)
     deadline = time.time() + args.max_minutes * 60 if args.max_minutes else None
 
-    what = (f"{args.cinema or 'all cinemas'} | {args.date} | "
+    what = (f"{args.cinema or 'all cinemas'} | {', '.join(args.dates)} | "
             f"{'at ' + args.time if args.time else 'before ' + args.before}"
-            f"{' | ' + args.lang if args.lang else ''}{' | screen ' + args.screen if args.screen else ''}")
+            f"{' | ' + args.lang if args.lang else ''}{' | ' + args.format if args.format else ''}"
+            f"{' | screen ' + args.screen if args.screen else ''}")
     print(f"Watching Avengers: Doomsday: {what}")
     print(f"Checking every {args.interval:g}s. Ctrl+C to stop.\n", flush=True)
 
@@ -258,21 +266,24 @@ def main():
         try:
             # Refresh the list of languages every 10 minutes.
             pages = []
+            first_page = None
             if not formats or time.time() - formats_at > 600:
-                st = fetch_page(args.date)
+                st = fetch_page(args.dates[0])
                 formats = language_formats(st) or [("", None)]
                 formats_at = time.time()
-                pages.append((None, st))
-            for lang, fmt in formats:
-                if args.lang and lang and args.lang.lower() not in lang.lower():
-                    continue
-                if pages and pages[0][0] is None and fmt and fmt.lower() in json.dumps(
-                        list((pages[0][1].get("movieSessions") or {}).keys())).lower():
-                    continue  # already have this language from the first page
-                pages.append((fmt, fetch_page(args.date, fmt)))
+                first_page = st
+            for d in args.dates:
+                for lang, fmt in formats:
+                    if args.lang and lang and args.lang.lower() not in lang.lower():
+                        continue
+                    keys = list(((first_page or {}).get("movieSessions") or {}).keys())
+                    if d == args.dates[0] and fmt and any(k.lower() == f"{fmt}{d}".lower() for k in keys):
+                        pages.append(first_page)  # already have this one
+                        continue
+                    pages.append(fetch_page(d, fmt))
 
             current = {}
-            for _, st in pages:
+            for st in pages:
                 for cinema, s in sessions_from(st):
                     if wanted(cinema, s, args):
                         current[s.get("sid")] = (cinema, s)
@@ -303,16 +314,16 @@ def main():
                 if open_now:
                     summary = "\n".join(describe(c, s) for c, s in open_now[:15])
                     push(f"Watcher started: {len(open_now)} matching shows have seats now",
-                         summary, f"{MOVIE_PAGE}?fromdate={args.date}", priority="default", tags="eyes")
+                         summary, f"{MOVIE_PAGE}?fromdate={args.dates[0]}", priority="default", tags="eyes")
                 if args.test_alarm:
                     big_alert("TEST - ticket alarm", "This is a test of the loud alert.",
-                              f"{MOVIE_PAGE}?fromdate={args.date}", "This is a test of your ticket alarm.")
+                              f"{MOVIE_PAGE}?fromdate={args.dates[0]}", "This is a test of your ticket alarm.")
                 first = False
 
             if newly_open:
                 lines = [describe(c, s) for c, s in newly_open]
                 fmt = newly_open[0][1].get("fid") or newly_open[0][1].get("mcd")
-                url = f"{MOVIE_PAGE}?{urllib.parse.urlencode({'frmtid': fmt, 'fromdate': args.date})}"
+                url = f"{MOVIE_PAGE}?{urllib.parse.urlencode({'frmtid': fmt, 'fromdate': newly_open[0][1].get('showDate') or args.dates[0]})}"
                 title = f"SEATS OPEN: {short_cinema(newly_open[0][0])} {newly_open[0][1].get('showTimeText')}"
                 if len(newly_open) > 1:
                     title += f" +{len(newly_open) - 1} more"

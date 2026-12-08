@@ -356,13 +356,31 @@ class Booker:
         self.seats, self.rows, self.driver = seats, rows, None
 
     def start(self):
+        import selenium
         from selenium import webdriver
         from selenium.webdriver.firefox.options import Options
+        from selenium.webdriver.firefox.service import Service
         os.makedirs(PROFILE_DIR, exist_ok=True)
+        log = os.path.join(os.path.dirname(PROFILE_DIR), "geckodriver.log")
+        print(f"[firefox] Selenium {selenium.__version__}. Starting Firefox "
+              "(the first time it downloads its driver, this can take a minute)...", flush=True)
+        done = threading.Event()
+
+        def watchdog():
+            for waited in (30, 60, 90, 120):
+                if done.wait(30):
+                    return
+                print(f"[firefox] still starting after {waited}s... "
+                      f"(details are being written to geckodriver.log)", flush=True)
+        threading.Thread(target=watchdog, daemon=True).start()
         opts = Options()
         opts.add_argument("-profile")
         opts.add_argument(PROFILE_DIR)
-        self.driver = webdriver.Firefox(options=opts)
+        try:
+            self.driver = webdriver.Firefox(options=opts, service=Service(log_output=log))
+        finally:
+            done.set()
+        print("[firefox] Firefox is up.", flush=True)
         self.driver.set_window_size(1100, 1000)
         self.driver.get("https://www.district.in/movies/")
         return self
@@ -498,6 +516,7 @@ class Booker:
 
 
 def login_flow():
+    print("Opening the script's own Firefox window for District sign-in.", flush=True)
     b = Booker().start()
     b.driver.get("https://www.district.in/")
     print("\nA Firefox window opened. Sign in to District there (phone number + OTP).")

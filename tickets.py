@@ -424,7 +424,9 @@ class Booker:
         t = s.get("showTimeText")
         d.get(cinema_url(s.get("cid"), date))
 
-        xpath = f"//*[not(*) and normalize-space(text())='{t}']"
+        # The time's own text, even if the box also holds an icon (desktop layout);
+        # non-breaking spaces are treated as normal spaces.
+        xpath = f"//*[text()[normalize-space(translate(., '\u00a0', ' '))='{t}']]"
         if not self._wait(lambda: d.find_elements(By.XPATH, xpath), 15):
             return f"{short_cinema(cinema)} {t}: couldn't find the showtime on the cinema page"
 

@@ -317,6 +317,34 @@ window.__pickSeats = function (nSeats, nRows, clickIt) {
 };
 """
 
+NEXT_STEP_JS = r"""
+// One step through District's flow after Proceed. Never presses anything with "pay" in it.
+const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+const txt = e => (e.innerText || e.textContent || '').trim();
+if (/order-review/.test(location.href)) return 'review';
+const body = document.body.innerText.toLowerCase();
+if (body.includes('log in or sign up')) return 'login';
+if (body.includes('booking is now closed') || body.includes('facing issues')) return 'closed';
+const buttons = [...document.querySelectorAll('button, [role=button], a')].filter(vis);
+const notPay = b => !/pay/i.test(txt(b));
+// food & drinks sheet
+const skip = buttons.find(b => /^skip$/i.test(txt(b)));
+if (skip) { skip.click(); return 'skipped-food'; }
+// terms & conditions box: tick any unticked box inside it, then accept
+const dlg = [...document.querySelectorAll('[role=dialog], [class*="odal"], [class*="heet"], [class*="opup"]')]
+  .filter(vis).find(d => /terms|conditions|t&c/i.test(d.innerText));
+if (dlg) {
+  dlg.querySelectorAll('input[type=checkbox]').forEach(c => { if (!c.checked) c.click(); });
+  const acc = [...dlg.querySelectorAll('button, [role=button]')].filter(vis).filter(notPay)
+    .find(b => /^(i\s*)?(accept|agree)|^(continue|proceed|ok|okay)$/i.test(txt(b)));
+  if (acc) { acc.click(); return 'accepted-terms'; }
+  return 'terms-no-button';
+}
+return 'waiting';
+"""
+
+PREFERENCE = ["sathyam", "palazzo", "vr mall"]   # which show to hold first
+
 
 def cinema_url(cid, date):
     slug = CINEMA_SLUGS.get(int(cid), "cinema")
@@ -369,6 +397,7 @@ class Booker:
     def open_and_pick(self, cinema, s):
         """Open one show in a new tab and pick seats. Returns a short text result."""
         from selenium.webdriver.common.by import By
+        self.last_ok = False
         self.ensure()
         d = self.driver
         d.switch_to.new_window("tab")
@@ -429,7 +458,39 @@ class Booker:
         pk = res["picked"]
         cols = ", ".join(re.sub(r".*column (\d+).*", r"\1", x) for x in pk["seats"])
         note = "" if n_sel == self.seats else f" (check: {n_sel} selected on page)"
+        self.last_ok = (n_sel == self.seats)
         return f"{short_cinema(cinema)} {t}: picked {pk['cls']} row {pk['row'].rstrip('.')} seats {cols}{note}"
+
+    def proceed_to_review(self):
+        """Press Proceed, skip food, accept terms if asked, stop at 'Review your booking'."""
+        from selenium.webdriver.common.by import By
+        d = self.driver
+        btns = [b for b in d.find_elements(By.XPATH, "//button[normalize-space(.)='Proceed']") if b.is_displayed()]
+        if not btns:
+            return "no Proceed button"
+        try:
+            btns[0].click()
+        except Exception:
+            d.execute_script("arguments[0].click();", btns[0])
+        end = time.time() + 25
+        last = ""
+        while time.time() < end:
+            try:
+                st = d.execute_script(NEXT_STEP_JS)
+            except Exception:
+                st = "waiting"
+            if st == "review":
+                return "held - on 'Review your booking' (NOT paid)"
+            if st == "login":
+                return "District asked you to log in - run --login again"
+            if st == "closed":
+                return "District says booking closed/unavailable"
+            if st in ("skipped-food", "accepted-terms"):
+                last = st
+                time.sleep(1.0)
+                continue
+            time.sleep(0.4)
+        return f"didn't reach the review page (last step: {last or 'none'})"
 
     def bring_to_front(self):
         if platform.system() == "Darwin":
@@ -487,6 +548,8 @@ def main():
                    help="test seat picking on a show that's on sale now (20 Dec Sathyam 9:05 AM), then exit")
     p.add_argument("--no-pick", action="store_true", help="only alert; don't open Firefox or pick seats")
     p.add_argument("--seats", type=int, default=2, help="how many seats together (default 2)")
+    p.add_argument("--no-hold", action="store_true",
+                   help="only select seats; don't press Proceed (no 7-minute hold)")
     p.add_argument("--rows", type=int, default=5,
                    help="how many back rows to look in, after skipping blocked ones (default 5)")
     args = p.parse_args()
@@ -646,18 +709,32 @@ def main():
                 alarm.start()
                 alerted.update(s.get("sid") for _, s in newly_open)
                 if booker:
-                    results = []
-                    for cinema, sess in newly_open:
+                    def pref(item):
+                        name = item[0].lower()
+                        return next((i for i, k in enumerate(PREFERENCE) if k in name), len(PREFERENCE))
+                    results, held = [], None
+                    for cinema, sess in sorted(newly_open, key=pref):
                         try:
                             r = booker.open_and_pick(cinema, sess)
+                            # District allows one booking in progress at a time, so only the
+                            # first (preferred) show with seats picked goes on to Proceed/hold.
+                            if booker.last_ok and held is None and not args.no_hold:
+                                h = booker.proceed_to_review()
+                                r += f"\n   -> {h}"
+                                held = booker.driver.current_window_handle
                         except Exception as e:
                             r = f"{short_cinema(cinema)} {sess.get('showTimeText')}: seat picking failed ({e})"
                         print("  " + r, flush=True)
                         results.append(r)
+                    if held:
+                        booker.driver.switch_to.window(held)
                     booker.bring_to_front()
-                    msg = "\n".join(results) + "\n\nGo to your Mac's Firefox, check the seats and press Proceed."
-                    pushover_note("Seats picked - press Proceed on your Mac", msg)
-                    push("Seats picked - press Proceed on your Mac", msg, priority="high", tags="seat")
+                    head = ("Seats HELD (~7 min) - pay on your Mac now" if held
+                            else "Seats picked - press Proceed on your Mac")
+                    msg = "\n".join(results) + ("\n\nOpen Firefox on your Mac and press Pay now before the timer runs out."
+                                               if held else "\n\nOpen Firefox on your Mac, check the seats and press Proceed.")
+                    pushover_note(head, msg)
+                    push(head, msg, priority="high", tags="seat")
                 alarm.join(timeout=60)
             elif not first:
                 print(f"[{stamp}] watching {len(current)} shows, no new openings", end="\r", flush=True)

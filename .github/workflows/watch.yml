@@ -1,0 +1,45 @@
+name: Sangam 9:25 watcher
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_push:
+        description: "Send a 'watcher is running' test notification"
+        type: boolean
+        default: true
+  schedule:
+    # Hourly. Each run keeps checking for ~5h40m; the concurrency group below
+    # keeps exactly one run going and one queued, so checks never stop.
+    - cron: "17 * * * *"
+
+concurrency:
+  group: sangam-watch
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Sangam every second
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          EXTRA=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.test_push }}" = "true" ]; then
+            EXTRA="--test-push"
+          fi
+          python3 -u sangam_watch.py --date 2026-12-17 --time 09:25 --screen sangam \
+            --interval 1 --max-minutes 340 $EXTRA
+
+      - name: Stop the schedule once the alert has gone out
+        if: hashFiles('ALERTED') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable watch.yml --repo "${{ github.repository }}"

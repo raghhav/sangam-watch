@@ -758,6 +758,7 @@ def main():
     warned = False
     status_shown = False
     current_hold = None    # (showTimeLocal, when) of the show we're holding
+    startup = True         # first successful check of this run
 
     while True:
         if deadline and time.time() > deadline:
@@ -808,7 +809,8 @@ def main():
                     note = "" if before is None else f" (was {before})"
                     print(f"[{stamp}] {tag} {describe(cinema, s)}{note}")
                 was_closed = (before is None or before == 0)
-                if avail > 0 and was_closed and sid not in alerted and (not first or args.alert_existing):
+                existing_ok = args.alert_existing and startup
+                if avail > 0 and sid not in alerted and ((was_closed and not first) or existing_ok):
                     newly_open.append((cinema, s))
                 seen[sid] = avail
 
@@ -820,10 +822,12 @@ def main():
                     summary = "\n".join(describe(c, s) for c, s in open_now[:15])
                     push(f"Watcher started: {len(open_now)} matching shows have seats now",
                          summary, f"{MOVIE_PAGE}?fromdate={args.dates[0]}", priority="default", tags="eyes")
+                first = False
+            if startup:
                 if args.test_alarm:
                     big_alert("TEST - ticket alarm", "This is a test of the loud alert.",
                               f"{MOVIE_PAGE}?fromdate={args.dates[0]}", "This is a test of your ticket alarm.")
-                first = False
+                startup = False
 
             try:
                 with open(args.state + ".tmp", "w") as f:

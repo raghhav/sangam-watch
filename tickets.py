@@ -383,6 +383,26 @@ def cleanup_stale_firefox():
             pass
 
 
+def find_local_firefox_parts():
+    """Paths to an already-downloaded geckodriver and the Firefox app, so Selenium
+    doesn't need its online 'driver manager' step (which can hang)."""
+    import glob
+    import shutil
+    driver = shutil.which("geckodriver")
+    if not driver:
+        found = glob.glob(os.path.expanduser("~/.cache/selenium/geckodriver/*/*/geckodriver"))
+        if found:
+            driver = max(found, key=os.path.getmtime)
+    binary = None
+    for cand in ("/Applications/Firefox.app/Contents/MacOS/firefox",
+                 os.path.expanduser("~/Applications/Firefox.app/Contents/MacOS/firefox"),
+                 shutil.which("firefox") or ""):
+        if cand and os.path.exists(cand):
+            binary = cand
+            break
+    return driver, binary
+
+
 def cinema_url(cid, date):
     slug = CINEMA_SLUGS.get(int(cid), "cinema")
     return f"https://www.district.in/movies/{slug}-CD{cid}?fromdate={date}"
@@ -414,11 +434,21 @@ class Booker:
         opts = Options()
         opts.add_argument("-profile")
         opts.add_argument(PROFILE_DIR)
+        driver_path, binary = find_local_firefox_parts()
+        if binary:
+            opts.binary_location = binary
+        if driver_path:
+            service = Service(executable_path=driver_path, log_output=log)
+            print(f"[firefox] using driver {driver_path}", flush=True)
+        else:
+            service = Service(log_output=log)
+            print("[firefox] no local driver found; letting Selenium download it", flush=True)
         box = {}
 
         def launch():
             try:
-                box["driver"] = webdriver.Firefox(options=opts, service=Service(log_output=log))
+                print("[firefox] launching browser...", flush=True)
+                box["driver"] = webdriver.Firefox(options=opts, service=service)
             except Exception as e:
                 box["error"] = e
         th = threading.Thread(target=launch, daemon=True)

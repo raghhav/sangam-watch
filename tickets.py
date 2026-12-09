@@ -366,6 +366,23 @@ return Math.max(a, m ? +m[1] : 0);
 PREFERENCE = ["sathyam", "palazzo", "vr mall"]   # tie-break when two shows start at the same time
 
 
+START_TIMEOUT = 100   # seconds to wait for Firefox before giving up (alerts keep working)
+
+
+def cleanup_stale_firefox():
+    """Close a Firefox/geckodriver left over from an earlier run and remove its profile lock."""
+    if platform.system() in ("Darwin", "Linux"):
+        subprocess.run(["pkill", "-f", PROFILE_DIR], capture_output=True)
+        time.sleep(1)
+    for name in ("lock", ".parentlock", "parent.lock"):
+        path = os.path.join(PROFILE_DIR, name)
+        try:
+            if os.path.islink(path) or os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
 def cinema_url(cid, date):
     slug = CINEMA_SLUGS.get(int(cid), "cinema")
     return f"https://www.district.in/movies/{slug}-CD{cid}?fromdate={date}"
@@ -381,13 +398,14 @@ class Booker:
         from selenium.webdriver.firefox.options import Options
         from selenium.webdriver.firefox.service import Service
         os.makedirs(PROFILE_DIR, exist_ok=True)
+        cleanup_stale_firefox()
         log = os.path.join(os.path.dirname(PROFILE_DIR), "geckodriver.log")
         print(f"[firefox] Selenium {selenium.__version__}. Starting Firefox "
               "(the first time it downloads its driver, this can take a minute)...", flush=True)
         done = threading.Event()
 
         def watchdog():
-            for waited in (30, 60, 90, 120):
+            for waited in (30, 60, 90):
                 if done.wait(30):
                     return
                 print(f"[firefox] still starting after {waited}s... "
@@ -396,10 +414,22 @@ class Booker:
         opts = Options()
         opts.add_argument("-profile")
         opts.add_argument(PROFILE_DIR)
-        try:
-            self.driver = webdriver.Firefox(options=opts, service=Service(log_output=log))
-        finally:
-            done.set()
+        box = {}
+
+        def launch():
+            try:
+                box["driver"] = webdriver.Firefox(options=opts, service=Service(log_output=log))
+            except Exception as e:
+                box["error"] = e
+        th = threading.Thread(target=launch, daemon=True)
+        th.start()
+        th.join(START_TIMEOUT)
+        done.set()
+        if "driver" not in box:
+            cleanup_stale_firefox()      # unstick anything half-started
+            raise RuntimeError(box.get("error") or
+                               f"Firefox didn't start within {START_TIMEOUT}s (see geckodriver.log)")
+        self.driver = box["driver"]
         print("[firefox] Firefox is up.", flush=True)
         self.driver.set_window_size(1100, 1000)
         self.driver.get("https://www.district.in/movies/")
@@ -620,21 +650,33 @@ def main():
     if args.login:
         login_flow()
         return 0
-    booker = None
-    if not args.no_pick:
-        if not os.path.isdir(PROFILE_DIR):
-            print("Seat picking is off: run `python3 tickets.py --login` once first.\n")
-        else:
-            try:
-                booker = Booker(args.seats, args.rows).start()
-                print("Firefox is ready for seat picking (leave that window open).")
-            except Exception as e:
-                print(f"Seat picking is off: couldn't start Firefox ({e}).\n"
-                      "Install with: pip3 install selenium\n")
-                booker = None
+    booker_box = {"booker": None, "lock": threading.Lock()}
+
+    def start_booker():
+        # Only one Firefox start at a time; a second caller waits for the first.
+        with booker_box["lock"]:
+            if booker_box["booker"] is not None:
+                return
+            _start_booker()
+
+    def _start_booker():
+        try:
+            booker_box["booker"] = Booker(args.seats, args.rows).start()
+            print("\nFirefox is ready for seat picking (leave that window open).", flush=True)
+        except Exception as e:
+            print(f"\nSeat picking is off for now: couldn't start Firefox ({e}).\n"
+                  "Alerts still work. It will try Firefox again when a show opens.", flush=True)
+
+    can_pick = not args.no_pick and os.path.isdir(PROFILE_DIR)
+    if not args.no_pick and not can_pick:
+        print("Seat picking is off: run `python3 tickets.py --login` once first.\n")
     if args.try_pick:
+        if not can_pick:
+            return 1
+        start_booker()
+        booker = booker_box["booker"]
         if not booker:
-            print("Can't test: seat picking isn't available (see above).")
+            print("Can't test: Firefox didn't start (see above).")
             return 1
         try_pick_flow(booker, args.try_show)
         try:
@@ -642,6 +684,8 @@ def main():
         except Exception:
             pass
         return 0
+    if can_pick:
+        threading.Thread(target=start_booker, daemon=True).start()
     args.cinemas = [c.strip().lower() for c in args.cinema.split(",") if c.strip()]
     args.dates = sorted(d.strip() for d in args.date.split(",") if d.strip())
 
@@ -769,9 +813,14 @@ def main():
                 print(f"\n[{stamp}] *** BOOKING OPEN ***\n  " + "\n  ".join(lines) + f"\n  -> {url}\n", flush=True)
                 alarm = threading.Thread(target=big_alert, daemon=True, args=(
                     title, "\n".join(lines), url,
-                    f"Tickets open at {short_cinema(newly_open[0][0])}. Book now.", booker is None))
+                    f"Tickets open at {short_cinema(newly_open[0][0])}. Book now.", not can_pick))
                 alarm.start()
                 alerted.update(s.get("sid") for _, s in newly_open)
+                booker = booker_box["booker"]
+                if booker is None and can_pick:
+                    print("  (Firefox wasn't ready; starting it now...)", flush=True)
+                    start_booker()
+                    booker = booker_box["booker"]
                 if booker:
                     def pref(item):
                         # Earliest show first; cinema order (PREFERENCE) only breaks ties.

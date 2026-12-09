@@ -363,7 +363,7 @@ const m = /Selected\s*(\d+)\s*Seats?/i.exec(document.body.innerText);
 return Math.max(a, m ? +m[1] : 0);
 """
 
-PREFERENCE = ["sathyam", "palazzo", "vr mall"]   # which show to hold first
+PREFERENCE = ["sathyam", "palazzo", "vr mall"]   # tie-break when two shows start at the same time
 
 
 def cinema_url(cid, date):
@@ -683,6 +683,7 @@ def main():
     errors = 0
     warned = False
     status_shown = False
+    current_hold = None    # (showTimeLocal, when) of the show we're holding
 
     while True:
         if deadline and time.time() > deadline:
@@ -773,18 +774,24 @@ def main():
                 alerted.update(s.get("sid") for _, s in newly_open)
                 if booker:
                     def pref(item):
+                        # Earliest show first; cinema order (PREFERENCE) only breaks ties.
                         name = item[0].lower()
-                        return next((i for i, k in enumerate(PREFERENCE) if k in name), len(PREFERENCE))
+                        rank = next((i for i, k in enumerate(PREFERENCE) if k in name), len(PREFERENCE))
+                        return (str(item[1].get("showTimeLocal", "")), rank)
                     results, held = [], None
                     for cinema, sess in sorted(newly_open, key=pref):
                         try:
                             r = booker.open_and_pick(cinema, sess)
                             # District allows one booking in progress at a time, so only the
-                            # first (preferred) show with seats picked goes on to Proceed/hold.
-                            if booker.last_ok and held is None and not args.no_hold:
+                            # earliest show with seats picked goes on to Proceed/hold.
+                            # Don't swap an active hold (~8 min) for a later show.
+                            hold_active = current_hold and time.time() - current_hold[1] < 8 * 60
+                            earlier = not hold_active or sess.get("showTimeLocal", "") < current_hold[0]
+                            if booker.last_ok and held is None and earlier and not args.no_hold:
                                 h = booker.proceed_to_review()
                                 r += f"\n   -> {h}"
                                 held = booker.driver.current_window_handle
+                                current_hold = (sess.get("showTimeLocal", ""), time.time())
                         except Exception as e:
                             r = f"{short_cinema(cinema)} {sess.get('showTimeText')}: seat picking failed ({e})"
                         print("  " + r, flush=True)

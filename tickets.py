@@ -581,6 +581,7 @@ class Booker:
         if not state:
             return f"{short_cinema(cinema)} {t}: seat map didn't load"
 
+        t_map = time.time()            # seat map is on screen from here
         self.close_popup_now()
         res = d.execute_script(SEAT_PICKER_JS + "\nreturn window.__pickSeats(arguments[0], arguments[1], true);",
                                self.seats, self.rows) or {}
@@ -594,10 +595,12 @@ class Booker:
             self.close_popup_now()
             return d.execute_script(SELECTED_JS) >= self.seats and self.seats
         n_sel = self._wait(selected_enough, 4) or d.execute_script(SELECTED_JS)
+        self.last_select_ms = int((time.time() - t_map) * 1000)
         pk = res["picked"]
         cols = ", ".join(re.sub(r".*column (\d+).*", r"\1", x) for x in pk["seats"])
         note = "" if n_sel == self.seats else f" (check: {n_sel} selected on page)"
         self.last_ok = (n_sel == self.seats)
+        note += f" (selected {self.last_select_ms} ms after the seat map appeared)"
         kind = (" (couple seat)" if pk.get("couple") else "") + ("" if pk.get("middle", True) else " (side block - middle was full)")
         return f"{short_cinema(cinema)} {t}: picked {pk['cls']} row {pk['row'].rstrip('.')} seats {cols}{kind}{note}"
 

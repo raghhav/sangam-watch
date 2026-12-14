@@ -2,8 +2,8 @@
 """
 Watch District (Chennai) for Avengers: Doomsday shows that open up.
 
-Default: PVR Sathyam, PVR Palazzo and PVR VR Mall (MS Infinity Vision 3D only)
-plus Kamala (any format), English, morning shows (before 12:00) on 17 Dec 2026. It alerts when a
+Default: PVR Sathyam, PVR Palazzo and PVR VR Mall (MS Infinity Vision 3D only),
+Kamala (any format), and Sangam (any format, only 12-3 AM shows), English, morning shows (before 12:00) on 17 Dec 2026. It alerts when a
 matching show gets seats on sale that it didn't have before: a new show
 added, or seats released on a full one.
 
@@ -107,6 +107,8 @@ def wanted(cinema, s, args):
     if local[:10] not in args.dates:
         return False
     hhmm = local[11:16]
+    if any(k in cinema.lower() for k in getattr(args, "midnight_only", [])) and hhmm >= "03:00":
+        return False                      # e.g. Sangam: only the 12 AM shows
     if args.time:
         if hhmm != args.time:
             return False
@@ -239,6 +241,7 @@ CINEMA_SLUGS = {
     1022274: "pvr-palazzo-the-nexus-vijaya-mall-chennai",
     1022304: "pvr-vr-mall-anna-nagar-chennai",
     5059: "kamala-cinemas-4k-rgb-laser-dolby-vadapalani-chennai",
+    1037033: "sangam-cinemas-4k-rgb-laser-dolby-atmos-64ch-couple-sofa-kilpauk-chennai",
 }
 SEAT_PICKER_JS = r"""// Picks N side-by-side seats on a District seat map.
 // Screen is at the bottom, so the back rows are at the top.
@@ -422,7 +425,7 @@ const m = /Selected\s*(\d+)\s*Seats?/i.exec(document.body.innerText);
 return Math.max(a, m ? +m[1] : 0);
 """
 
-PREFERENCE = ["sathyam", "palazzo", "vr mall", "kamala"]   # tie-break when two shows start at the same time
+PREFERENCE = ["sathyam", "palazzo", "vr mall", "kamala", "sangam"]   # tie-break when two shows start at the same time
 
 
 START_TIMEOUT = 100   # seconds to wait for Firefox before giving up (alerts keep working)
@@ -726,15 +729,17 @@ def main():
     p = argparse.ArgumentParser(description="Watch District for Avengers: Doomsday shows opening")
     p.add_argument("--date", default="2026-12-17",
                    help="show date(s) YYYY-MM-DD, comma-separated (default 2026-12-17)")
-    p.add_argument("--cinema", default="sathyam,palazzo,vr mall,kamala",
-                   help='comma-separated cinema name words; "" = all (default "sathyam,palazzo,vr mall,kamala")')
+    p.add_argument("--cinema", default="sathyam,palazzo,vr mall,kamala,sangam",
+                   help='comma-separated cinema name words; "" = all (default "sathyam,palazzo,vr mall,kamala,sangam")')
     p.add_argument("--before", default="12:00", help="only shows starting before HH:MM (default 12:00)")
     p.add_argument("--time", default="", help="exact show time HH:MM (overrides --before)")
     p.add_argument("--lang", default="english", help='english / tamil / "" for all (default english)')
     p.add_argument("--format", default="infinity",
                    help='screen format word, e.g. "infinity", "imax", "3d"; "" = any (default infinity)')
-    p.add_argument("--any-format-at", default="kamala",
-                   help='cinemas where any screen format is fine (default "kamala"; "" = none)')
+    p.add_argument("--any-format-at", default="kamala,sangam",
+                   help='cinemas where any screen format is fine (default "kamala,sangam"; "" = none)')
+    p.add_argument("--midnight-only-at", default="sangam",
+                   help='cinemas where only after-midnight shows (12:00-2:59 AM) count (default "sangam")')
     p.add_argument("--screen", default="", help="screen name word, e.g. sangam / padmam / imax")
     p.add_argument("--interval", type=float, default=2.0,
                    help="seconds between checks (default 2; each check downloads ~1 MB per language)")
@@ -802,6 +807,7 @@ def main():
         threading.Thread(target=start_booker, daemon=True).start()
     args.cinemas = [c.strip().lower() for c in args.cinema.split(",") if c.strip()]
     args.any_format = [c.strip().lower() for c in args.any_format_at.split(",") if c.strip()]
+    args.midnight_only = [c.strip().lower() for c in args.midnight_only_at.split(",") if c.strip()]
     args.dates = sorted(d.strip() for d in args.date.split(",") if d.strip())
 
     cutoff = args.time or args.before or "23:59"
@@ -812,6 +818,7 @@ def main():
             f"{'at ' + args.time if args.time else 'before ' + args.before}"
             f"{' | ' + args.lang if args.lang else ''}{' | ' + args.format if args.format else ''}"
             f"{' (any format at ' + ', '.join(args.any_format) + ')' if args.format and args.any_format else ''}"
+            f"{' | only 12-3 AM shows at ' + ', '.join(args.midnight_only) if args.midnight_only else ''}"
             f"{' | screen ' + args.screen if args.screen else ''}")
     print(f"Watching Avengers: Doomsday: {what}")
     print(f"Checking every {args.interval:g}s. Ctrl+C to stop.\n", flush=True)
@@ -825,7 +832,7 @@ def main():
     # Pick up where a previous run left off (e.g. after an automatic restart),
     # so a show that opened while the script was down still sets off the alarm.
     signature = json.dumps([args.cinemas, args.dates, args.time, args.before,
-                            args.lang, args.screen, args.format, args.any_format])
+                            args.lang, args.screen, args.format, args.any_format, args.midnight_only])
     try:
         with open(args.state) as f:
             saved = json.load(f)

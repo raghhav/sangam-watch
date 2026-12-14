@@ -241,16 +241,20 @@ CINEMA_SLUGS = {
     5059: "kamala-cinemas-4k-rgb-laser-dolby-vadapalani-chennai",
 }
 SEAT_PICKER_JS = r"""// Picks N side-by-side seats on a District seat map.
-// Rule: screen is at the bottom, so the back rows are at the top.
-//   1. Skip back rows that have no free seats at all (e.g. blocked rows A, B).
-//   2. Look at the next `nRows` rows, but never past the middle of the hall.
-//   3. In those rows, find N free seats side by side (no aisle between them).
-//   4. Prefer the middle block of seats (between the aisles) in any of those
-//      rows; within it the row furthest back, then the pair closest to the
-//      centre, moving outward. Side blocks only if every middle block is full.
-// Returns {picked:{row, cls, offCenter, seats:[labels]}, considered:[...]} and,
-// if clickIt is true, clicks those seats (selection only, no Proceed/Pay).
-window.__pickSeats = function (nSeats, nRows, clickIt) {
+// Screen is at the bottom, so the back rows are at the top.
+//   1. Only rows in the back half of the main seating (never close to the
+//      screen); `depth` (default 0.5) sets how far forward it may go.
+//   2. In each row, the "middle block": the block of seats crossing the row's
+//      centre line, or the blocks on either side of a centre aisle. Blocks off
+//      to one side (e.g. Kamala's Lounge rows) are never "middle". Every row is
+//      limited to the same reach from the centre as the hall's middle blocks.
+//   3. The pair closest to the centre wins, moving outward one seat at a time;
+//      between equally central pairs, the one further back wins.
+//   4. Couple seats sold together: one click selects the pair; never split pairs.
+//   5. If no middle pair is free: pick nothing (unless allowSide is true).
+// Returns {picked:{row, cls, seats, couple, middle, seatsFromCentre}, rows:[...]}.
+window.__pickSeats = function (nSeats, nRows, clickIt, allowSide, depth) {
+  depth = depth || 0.5;
   const spans = [...document.querySelectorAll(
     'span.available, span[class*="__disable"], span[class*="__blank"]')];
   const cells = spans.map(s => {
@@ -260,7 +264,6 @@ window.__pickSeats = function (nSeats, nRows, clickIt) {
       kind: /__active/.test(s.className) || /^selected/i.test(s.getAttribute('aria-label') || '') ? 'S'
           : s.classList.contains('available') ? 'O' : (/__blank/.test(s.className) ? '_' : 'x'),
       label: s.getAttribute('aria-label') || '',
-      // couple seats sold together: District marks the pair's left and right seat
       grp: /__leftGroupSeat/.test(s.className) ? 'L' : (/__rightGroupSeat/.test(s.className) ? 'R' : '')
     };
   }).filter(c => c.w > 0);
@@ -282,73 +285,95 @@ window.__pickSeats = function (nSeats, nRows, clickIt) {
 
   const seats = cells.filter(c => c.kind !== '_');
   const minX = Math.min(...seats.map(c => c.x)), maxX = Math.max(...seats.map(c => c.x));
-  const center = (minX + maxX) / 2, half = (maxX - minX) / 2 || 1;
-  const midY = (rows[0].y + rows[rows.length - 1].y) / 2;
+  const hallW = (maxX - minX) || 1, hallC = (minX + maxX) / 2;
+  const median = a => { const s = [...a].sort((p, q) => p - q); return s[Math.floor(s.length / 2)]; };
 
-  let i = 0;
-  while (i < rows.length && !rows[i].cells.some(c => c.kind === 'O')) i++;
-  const cand = rows.slice(i, i + nRows);
+  // One seat spacing for the whole hall (rows with only a few scattered seats would mislead).
+  const allD = [];
+  for (const r of rows) {
+    const xs = r.cells.filter(c => c.kind !== '_').map(c => c.x);
+    for (let k = 1; k < xs.length; k++) allD.push(xs[k] - xs[k - 1]);
+  }
+  const pitch = median(allD.length ? allD : [30]) || 30;
 
-  const pitchOf = r => {
-    const xs = r.cells.filter(c => c.kind !== '_').map(c => c.x), d = [];
-    for (let k = 1; k < xs.length; k++) d.push(xs[k] - xs[k - 1]);
-    d.sort((a, b) => a - b);
-    return d[Math.floor(d.length / 2)] || 30;
-  };
-
-  // Split a row into blocks separated by aisles (blank cells or wide gaps) and
-  // return the block that holds the hall's centre line (or is nearest to it).
-  const middleBlockOf = (r, p) => {
+  // Per row: blocks (split at aisles), centre line and middle blocks.
+  for (const r of rows) {
+    const real = r.cells.filter(c => c.kind !== '_');
+    const xs = real.map(c => c.x);
+    r.p = pitch;
     const blocks = []; let cur = [], prevX = null;
     for (const c of r.cells) {
       if (c.kind === '_') { if (cur.length) blocks.push(cur); cur = []; prevX = null; continue; }
-      if (prevX !== null && c.x - prevX > p * 1.5) { blocks.push(cur); cur = []; }
+      if (prevX !== null && c.x - prevX > r.p * 1.5) { blocks.push(cur); cur = []; }
       cur.push(c); prevX = c.x;
     }
     if (cur.length) blocks.push(cur);
-    let bestB = null, bestD = Infinity;
-    for (const b of blocks) {
-      const lo = b[0].x, hi = b[b.length - 1].x;
-      const d = center < lo ? lo - center : center > hi ? center - hi : 0;
-      if (d < bestD) { bestD = d; bestB = b; }
+    r.blocks = blocks;
+    const lo = xs[0], hi = xs[xs.length - 1];
+    r.c = (hi - lo) >= 0.7 * hallW ? (lo + hi) / 2 : hallC;   // short side rows use the hall's centre
+    const containing = blocks.find(b => b[0].x <= r.c && r.c <= b[b.length - 1].x);
+    if (containing) r.mid = [containing];
+    else {                                                  // centre aisle: the blocks either side
+      const left = blocks.filter(b => b[b.length - 1].x < r.c).pop();
+      const right = blocks.find(b => b[0].x > r.c);
+      r.mid = [left, right].filter(b => b && Math.min(Math.abs(b[0].x - r.c),
+                                                       Math.abs(b[b.length - 1].x - r.c)) <= 5 * r.p);
     }
-    return new Set(bestB || []);
-  };
+  }
+  // How far the middle block reaches from the centre, taken from rows whose middle
+  // block crosses the centre line and that have aisles. Every row (incl. long rows
+  // with no aisles, or rows with a centre aisle) is limited to that reach.
+  const reachRows = rows.filter(r => r.blocks.length >= 2 && r.mid.length === 1 &&
+                                     r.mid[0][0].x <= r.c && r.c <= r.mid[0][r.mid[0].length - 1].x);
+  const reach = reachRows.length
+    ? median(reachRows.map(r => Math.max(r.c - r.mid[0][0].x, r.mid[0][r.mid[0].length - 1].x - r.c)))
+    : hallW / 4;
+
+  // "Back half" is measured from the first row that has a middle block (side-only
+  // rows like Kamala's Lounges don't use it up) to the front row.
+  const firstMid = rows.find(r => r.mid.length) || rows[0];
+  const limitY = firstMid.y + depth * (rows[rows.length - 1].y - firstMid.y);
 
   let best = null;
-  cand.forEach((r, ri) => {
-    if (r.y > midY) return;                      // front half of the hall: too close to the screen
-    const p = pitchOf(r), cs = r.cells;
-    const middle = middleBlockOf(r, p);
+  const report = [];
+  rows.forEach((r, ri) => {
+    if (r.y > limitY) return;                            // too close to the screen
+    const midSet = new Set(r.mid.flat());
+    const inZone = c => Math.abs(c.x - r.c) <= reach + r.p * 0.6;
+    const midCols = [...midSet].filter(inZone).map(c => (/column (\d+)/.exec(c.label) || [])[1]).filter(Boolean);
+    report.push(`${r.cls} ${r.row}: middle cols ${midCols.length ? midCols[0] + '-' + midCols[midCols.length - 1] : 'none'}`);
+    const cs = r.cells;
     for (let k = 0; k + nSeats <= cs.length; k++) {
       const grp = cs.slice(k, k + nSeats);
       if (!grp.every(c => c.kind === 'O')) continue;
       let together = true;
-      for (let j = 1; j < grp.length; j++) if (grp[j].x - grp[j - 1].x > p * 1.5) together = false;
+      for (let j = 1; j < grp.length; j++) if (grp[j].x - grp[j - 1].x > r.p * 1.5) together = false;
       if (!together) continue;
-      // Don't split couple pairs: either all single seats, or whole pairs (L then R).
       const tags = grp.map(c => c.grp).join('');
       let clickEls;
       if (!/[LR]/.test(tags)) clickEls = grp.map(c => c.el);
       else if (/^(LR)+$/.test(tags)) clickEls = grp.filter(c => c.grp === 'L').map(c => c.el);  // one click per pair
       else continue;
+      const inMiddle = grp.every(c => midSet.has(c) && inZone(c));
+      if (!inMiddle && !allowSide) continue;
       const gx = grp.reduce((s, c) => s + c.x, 0) / grp.length;
-      const off = Math.abs(gx - center) / half;
-      // Priority: middle block (any row) > side blocks; then back-most row; then closest to centre.
-      const inMiddle = grp.every(c => middle.has(c));
-      const score = (inMiddle ? 0 : 1000) + ri * 10 + off;
+      const fromCentre = Math.round(Math.abs(gx - r.c) / r.p);   // in seats
+      const score = (inMiddle ? 0 : 1e6) + fromCentre * 1000 + ri;  // centre first, then back rows
       if (!best || score < best.score) best = {
-        score, row: r.row, cls: r.cls, off: +off.toFixed(2),
-        seats: grp.map(c => c.label.replace(/\s+/g, ' ').trim()), els: clickEls,
-        couple: /[LR]/.test(tags), middle: inMiddle
+        score, row: r.row, cls: r.cls, fromCentre, middle: inMiddle,
+        seats: grp.map(c => c.label.replace(/\s+/g, ' ').trim()), els: clickEls, couple: /[LR]/.test(tags),
+        printed: grp.map(c => (c.el.innerText || '').trim())
       };
     }
   });
 
-  const considered = cand.map(r => `${r.cls} ${r.row}: ` + r.cells.map(c => c.kind).join(''));
-  if (!best) return { picked: null, considered };
+  if (!best) return { picked: null, rows: report };
   if (clickIt) best.els.forEach(e => { e.scrollIntoView({ block: 'center' }); e.click(); });
-  return { picked: { row: best.row, cls: best.cls, offCenter: best.off, seats: best.seats, couple: best.couple, middle: best.middle }, considered };
+  return {
+    picked: { row: best.row, cls: best.cls, seats: best.seats, couple: best.couple,
+              middle: best.middle, seatsFromCentre: best.fromCentre, printed: best.printed },
+    rows: report
+  };
 };
 """
 
@@ -443,8 +468,9 @@ def cinema_url(cid, date):
 
 
 class Booker:
-    def __init__(self, seats=2, rows=5):
+    def __init__(self, seats=2, rows=5, allow_side=False, depth=0.5):
         self.seats, self.rows, self.driver = seats, rows, None
+        self.allow_side, self.depth = allow_side, depth
 
     def start(self):
         import selenium
@@ -583,13 +609,13 @@ class Booker:
 
         t_map = time.time()            # seat map is on screen from here
         self.close_popup_now()
-        res = d.execute_script(SEAT_PICKER_JS + "\nreturn window.__pickSeats(arguments[0], arguments[1], true);",
-                               self.seats, self.rows) or {}
+        res = d.execute_script(SEAT_PICKER_JS + "\nreturn window.__pickSeats(arguments[0], arguments[1], true, arguments[2], arguments[3]);",
+                               self.seats, self.rows, self.allow_side, self.depth) or {}
         if res.get("error"):
             return f"{short_cinema(cinema)} {t}: {res['error']}"
         if not res.get("picked"):
-            return (f"{short_cinema(cinema)} {t}: no {self.seats} seats together in the back rows "
-                    f"(tab left open so you can choose)")
+            return (f"{short_cinema(cinema)} {t}: no {self.seats} free seats together in the middle seats "
+                    f"of the back half (tab left open so you can choose)")
         # Wait only until both seats show as selected, closing e.g. 'Introducing Best Seats' if it pops up.
         def selected_enough():
             self.close_popup_now()
@@ -597,11 +623,15 @@ class Booker:
         n_sel = self._wait(selected_enough, 4) or d.execute_script(SELECTED_JS)
         self.last_select_ms = int((time.time() - t_map) * 1000)
         pk = res["picked"]
-        cols = ", ".join(re.sub(r".*column (\d+).*", r"\1", x) for x in pk["seats"])
+        printed = [p for p in (pk.get("printed") or []) if p]
+        cols = ", ".join(printed) if len(printed) == len(pk["seats"]) else \
+            ", ".join(re.sub(r".*column (\d+).*", r"\1", x) for x in pk["seats"])
         note = "" if n_sel == self.seats else f" (check: {n_sel} selected on page)"
         self.last_ok = (n_sel == self.seats)
         note += f" (selected {self.last_select_ms} ms after the seat map appeared)"
-        kind = (" (couple seat)" if pk.get("couple") else "") + ("" if pk.get("middle", True) else " (side block - middle was full)")
+        kind = (" (couple seat)" if pk.get("couple") else "") + \
+               ("" if pk.get("middle", True) else " (side block - middle was full)") + \
+               f", {pk.get('seatsFromCentre', 0)} seats from centre"
         return f"{short_cinema(cinema)} {t}: picked {pk['cls']} row {pk['row'].rstrip('.')} seats {cols}{kind}{note}"
 
     def close_popup_now(self):
@@ -724,8 +754,11 @@ def main():
     p.add_argument("--seats", type=int, default=2, help="how many seats together (default 2)")
     p.add_argument("--no-hold", action="store_true",
                    help="only select seats; don't press Proceed (no 7-minute hold)")
-    p.add_argument("--rows", type=int, default=5,
-                   help="how many back rows to look in, after skipping blocked ones (default 5)")
+    p.add_argument("--rows", type=int, default=5, help=argparse.SUPPRESS)   # no longer used
+    p.add_argument("--allow-side", action="store_true",
+                   help="if no middle seats are free, pick side seats instead of leaving it to you")
+    p.add_argument("--depth", type=float, default=0.5,
+                   help="how far forward it may pick: 0.5 = back half of the main seating (default)")
     args = p.parse_args()
 
     if args.login:
@@ -742,7 +775,7 @@ def main():
 
     def _start_booker():
         try:
-            booker_box["booker"] = Booker(args.seats, args.rows).start()
+            booker_box["booker"] = Booker(args.seats, args.rows, args.allow_side, args.depth).start()
             print("\nFirefox is ready for seat picking (leave that window open).", flush=True)
         except Exception as e:
             print(f"\nSeat picking is off for now: couldn't start Firefox ({e}).\n"

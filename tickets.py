@@ -2,7 +2,7 @@
 """
 Watch District (Chennai) for Avengers: Doomsday shows that open up.
 
-Default: PVR Sathyam, PVR Palazzo and PVR VR Mall, English, MS Infinity
+Default: PVR Sathyam, PVR Palazzo, PVR VR Mall and Kamala, English, MS Infinity
 Vision 3D, morning shows (before 12:00) on 17 Dec 2026. It alerts when a
 matching show gets seats on sale that it didn't have before: a new show
 added, or seats released on a full one.
@@ -237,6 +237,7 @@ CINEMA_SLUGS = {
     1022244: "pvr-sathyam-royapettah-chennai",
     1022274: "pvr-palazzo-the-nexus-vijaya-mall-chennai",
     1022304: "pvr-vr-mall-anna-nagar-chennai",
+    5059: "kamala-cinemas-4k-rgb-laser-dolby-vadapalani-chennai",
 }
 SEAT_PICKER_JS = r"""// Picks N side-by-side seats on a District seat map.
 // Rule: screen is at the bottom, so the back rows are at the top.
@@ -363,7 +364,7 @@ const m = /Selected\s*(\d+)\s*Seats?/i.exec(document.body.innerText);
 return Math.max(a, m ? +m[1] : 0);
 """
 
-PREFERENCE = ["sathyam", "palazzo", "vr mall"]   # tie-break when two shows start at the same time
+PREFERENCE = ["sathyam", "palazzo", "vr mall", "kamala"]   # tie-break when two shows start at the same time
 
 
 START_TIMEOUT = 100   # seconds to wait for Firefox before giving up (alerts keep working)
@@ -647,8 +648,8 @@ def main():
     p = argparse.ArgumentParser(description="Watch District for Avengers: Doomsday shows opening")
     p.add_argument("--date", default="2026-12-17",
                    help="show date(s) YYYY-MM-DD, comma-separated (default 2026-12-17)")
-    p.add_argument("--cinema", default="sathyam,palazzo,vr mall",
-                   help='comma-separated cinema name words; "" = all (default "sathyam,palazzo,vr mall")')
+    p.add_argument("--cinema", default="sathyam,palazzo,vr mall,kamala",
+                   help='comma-separated cinema name words; "" = all (default "sathyam,palazzo,vr mall,kamala")')
     p.add_argument("--before", default="12:00", help="only shows starting before HH:MM (default 12:00)")
     p.add_argument("--time", default="", help="exact show time HH:MM (overrides --before)")
     p.add_argument("--lang", default="english", help='english / tamil / "" for all (default english)')

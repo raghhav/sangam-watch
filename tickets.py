@@ -258,7 +258,9 @@ window.__pickSeats = function (nSeats, nRows, clickIt) {
       el: s, x: r.left + r.width / 2, y: Math.round(r.top + r.height / 2), w: r.width,
       kind: /__active/.test(s.className) || /^selected/i.test(s.getAttribute('aria-label') || '') ? 'S'
           : s.classList.contains('available') ? 'O' : (/__blank/.test(s.className) ? '_' : 'x'),
-      label: s.getAttribute('aria-label') || ''
+      label: s.getAttribute('aria-label') || '',
+      // couple seats sold together: District marks the pair's left and right seat
+      grp: /__leftGroupSeat/.test(s.className) ? 'L' : (/__rightGroupSeat/.test(s.className) ? 'R' : '')
     };
   }).filter(c => c.w > 0);
   if (!cells.length) return { error: 'no seat map on this page' };
@@ -303,12 +305,19 @@ window.__pickSeats = function (nSeats, nRows, clickIt) {
       let together = true;
       for (let j = 1; j < grp.length; j++) if (grp[j].x - grp[j - 1].x > p * 1.5) together = false;
       if (!together) continue;
+      // Don't split couple pairs: either all single seats, or whole pairs (L then R).
+      const tags = grp.map(c => c.grp).join('');
+      let clickEls;
+      if (!/[LR]/.test(tags)) clickEls = grp.map(c => c.el);
+      else if (/^(LR)+$/.test(tags)) clickEls = grp.filter(c => c.grp === 'L').map(c => c.el);  // one click per pair
+      else continue;
       const gx = grp.reduce((s, c) => s + c.x, 0) / grp.length;
       const off = Math.abs(gx - center) / half;
       const score = (off <= 0.5 ? 0 : 1000) + ri * 10 + off;
       if (!best || score < best.score) best = {
         score, row: r.row, cls: r.cls, off: +off.toFixed(2),
-        seats: grp.map(c => c.label.replace(/\s+/g, ' ').trim()), els: grp.map(c => c.el)
+        seats: grp.map(c => c.label.replace(/\s+/g, ' ').trim()), els: clickEls,
+        couple: /[LR]/.test(tags)
       };
     }
   });
@@ -316,7 +325,7 @@ window.__pickSeats = function (nSeats, nRows, clickIt) {
   const considered = cand.map(r => `${r.cls} ${r.row}: ` + r.cells.map(c => c.kind).join(''));
   if (!best) return { picked: null, considered };
   if (clickIt) best.els.forEach(e => { e.scrollIntoView({ block: 'center' }); e.click(); });
-  return { picked: { row: best.row, cls: best.cls, offCenter: best.off, seats: best.seats }, considered };
+  return { picked: { row: best.row, cls: best.cls, offCenter: best.off, seats: best.seats, couple: best.couple }, considered };
 };
 """
 
@@ -566,7 +575,8 @@ class Booker:
         cols = ", ".join(re.sub(r".*column (\d+).*", r"\1", x) for x in pk["seats"])
         note = "" if n_sel == self.seats else f" (check: {n_sel} selected on page)"
         self.last_ok = (n_sel == self.seats)
-        return f"{short_cinema(cinema)} {t}: picked {pk['cls']} row {pk['row'].rstrip('.')} seats {cols}{note}"
+        kind = " (couple seat)" if pk.get("couple") else ""
+        return f"{short_cinema(cinema)} {t}: picked {pk['cls']} row {pk['row'].rstrip('.')} seats {cols}{kind}{note}"
 
     def close_popup_now(self):
         """Close an info popup if one is showing right now (no waiting)."""

@@ -436,6 +436,7 @@ class Booker:
         opts = Options()
         opts.add_argument("-profile")
         opts.add_argument(PROFILE_DIR)
+        opts.page_load_strategy = "eager"   # act as soon as the page is usable, not after every image
         driver_path, binary = find_local_firefox_parts()
         if binary:
             opts.binary_location = binary
@@ -491,7 +492,7 @@ class Booker:
                     return v
             except Exception:
                 pass
-            time.sleep(0.25)
+            time.sleep(0.05)
         return None
 
     def open_and_pick(self, cinema, s):
@@ -548,7 +549,7 @@ class Booker:
         if not state:
             return f"{short_cinema(cinema)} {t}: seat map didn't load"
 
-        self.dismiss_popups(3)
+        self.close_popup_now()
         res = d.execute_script(SEAT_PICKER_JS + "\nreturn window.__pickSeats(arguments[0], arguments[1], true);",
                                self.seats, self.rows) or {}
         if res.get("error"):
@@ -556,15 +557,26 @@ class Booker:
         if not res.get("picked"):
             return (f"{short_cinema(cinema)} {t}: no {self.seats} seats together in the back rows "
                     f"(tab left open so you can choose)")
-        time.sleep(1)
-        self.dismiss_popups(3)          # e.g. 'Introducing Best Seats' after clicking a best seat
-        n_sel = self._wait(lambda: d.execute_script(SELECTED_JS) >= self.seats and self.seats, 4) \
-            or d.execute_script(SELECTED_JS)
+        # Wait only until both seats show as selected, closing e.g. 'Introducing Best Seats' if it pops up.
+        def selected_enough():
+            self.close_popup_now()
+            return d.execute_script(SELECTED_JS) >= self.seats and self.seats
+        n_sel = self._wait(selected_enough, 4) or d.execute_script(SELECTED_JS)
         pk = res["picked"]
         cols = ", ".join(re.sub(r".*column (\d+).*", r"\1", x) for x in pk["seats"])
         note = "" if n_sel == self.seats else f" (check: {n_sel} selected on page)"
         self.last_ok = (n_sel == self.seats)
         return f"{short_cinema(cinema)} {t}: picked {pk['cls']} row {pk['row'].rstrip('.')} seats {cols}{note}"
+
+    def close_popup_now(self):
+        """Close an info popup if one is showing right now (no waiting)."""
+        try:
+            hit = self.driver.execute_script(POPUP_JS)
+        except Exception:
+            hit = None
+        if hit:
+            print(f"  (closed popup: {hit})", flush=True)
+        return hit
 
     def dismiss_popups(self, seconds):
         end = time.time() + seconds
@@ -587,13 +599,12 @@ class Booker:
         """Press Proceed, skip food, accept terms if asked, stop at 'Review your booking'."""
         from selenium.webdriver.common.by import By
         d = self.driver
+        self.close_popup_now()      # a late 'Best Seats' popup could sit over Proceed
         btns = [b for b in d.find_elements(By.XPATH, "//button[normalize-space(.)='Proceed']") if b.is_displayed()]
         if not btns:
             return "no Proceed button"
-        try:
-            btns[0].click()
-        except Exception:
-            d.execute_script("arguments[0].click();", btns[0])
+        # Press it directly (an overlay can't block this), and immediately.
+        d.execute_script("arguments[0].click();", btns[0])
         end = time.time() + 25
         last = ""
         while time.time() < end:
@@ -609,9 +620,9 @@ class Booker:
                 return "District says booking closed/unavailable"
             if st in ("skipped-food", "accepted-terms", "continued"):
                 last = st
-                time.sleep(1.0)
+                time.sleep(0.15)
                 continue
-            time.sleep(0.4)
+            time.sleep(0.1)
         return f"didn't reach the review page (last step: {last or 'none'})"
 
     def bring_to_front(self):
@@ -868,9 +879,11 @@ def main():
                         rank = next((i for i, k in enumerate(PREFERENCE) if k in name), len(PREFERENCE))
                         return (str(item[1].get("showTimeLocal", "")), rank)
                     results, held = [], None
+                    t_spot = time.time()
                     for cinema, sess in sorted(newly_open, key=pref):
                         try:
                             r = booker.open_and_pick(cinema, sess)
+                            r += f"  [{time.time() - t_spot:.1f}s]"
                             # District allows one booking in progress at a time, so only the
                             # earliest show with seats picked goes on to Proceed/hold.
                             # Don't swap an active hold (~8 min) for a later show.
@@ -878,7 +891,7 @@ def main():
                             earlier = not hold_active or sess.get("showTimeLocal", "") < current_hold[0]
                             if booker.last_ok and held is None and earlier and not args.no_hold:
                                 h = booker.proceed_to_review()
-                                r += f"\n   -> {h}"
+                                r += f"\n   -> {h}  [{time.time() - t_spot:.1f}s after spotting it]"
                                 held = booker.driver.current_window_handle
                                 current_hold = (sess.get("showTimeLocal", ""), time.time())
                         except Exception as e:

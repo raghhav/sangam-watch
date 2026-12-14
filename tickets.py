@@ -2,8 +2,8 @@
 """
 Watch District (Chennai) for Avengers: Doomsday shows that open up.
 
-Default: PVR Sathyam, PVR Palazzo, PVR VR Mall and Kamala, English, MS Infinity
-Vision 3D, morning shows (before 12:00) on 17 Dec 2026. It alerts when a
+Default: PVR Sathyam, PVR Palazzo and PVR VR Mall (MS Infinity Vision 3D only)
+plus Kamala (any format), English, morning shows (before 12:00) on 17 Dec 2026. It alerts when a
 matching show gets seats on sale that it didn't have before: a new show
 added, or seats released on a full one.
 
@@ -116,7 +116,8 @@ def wanted(cinema, s, args):
         return False
     if args.screen and args.screen.lower() not in str(s.get("audi", "")).lower():
         return False
-    if args.format and args.format.lower() not in str(s.get("scrnFmt", "")).lower():
+    any_fmt = any(k in cinema.lower() for k in getattr(args, "any_format", []))
+    if args.format and not any_fmt and args.format.lower() not in str(s.get("scrnFmt", "")).lower():
         return False
     return True
 
@@ -655,6 +656,8 @@ def main():
     p.add_argument("--lang", default="english", help='english / tamil / "" for all (default english)')
     p.add_argument("--format", default="infinity",
                    help='screen format word, e.g. "infinity", "imax", "3d"; "" = any (default infinity)')
+    p.add_argument("--any-format-at", default="kamala",
+                   help='cinemas where any screen format is fine (default "kamala"; "" = none)')
     p.add_argument("--screen", default="", help="screen name word, e.g. sangam / padmam / imax")
     p.add_argument("--interval", type=float, default=2.0,
                    help="seconds between checks (default 2; each check downloads ~1 MB per language)")
@@ -718,6 +721,7 @@ def main():
     if can_pick:
         threading.Thread(target=start_booker, daemon=True).start()
     args.cinemas = [c.strip().lower() for c in args.cinema.split(",") if c.strip()]
+    args.any_format = [c.strip().lower() for c in args.any_format_at.split(",") if c.strip()]
     args.dates = sorted(d.strip() for d in args.date.split(",") if d.strip())
 
     cutoff = args.time or args.before or "23:59"
@@ -727,6 +731,7 @@ def main():
     what = (f"{args.cinema or 'all cinemas'} | {', '.join(args.dates)} | "
             f"{'at ' + args.time if args.time else 'before ' + args.before}"
             f"{' | ' + args.lang if args.lang else ''}{' | ' + args.format if args.format else ''}"
+            f"{' (any format at ' + ', '.join(args.any_format) + ')' if args.format and args.any_format else ''}"
             f"{' | screen ' + args.screen if args.screen else ''}")
     print(f"Watching Avengers: Doomsday: {what}")
     print(f"Checking every {args.interval:g}s. Ctrl+C to stop.\n", flush=True)
@@ -740,7 +745,7 @@ def main():
     # Pick up where a previous run left off (e.g. after an automatic restart),
     # so a show that opened while the script was down still sets off the alarm.
     signature = json.dumps([args.cinemas, args.dates, args.time, args.before,
-                            args.lang, args.screen, args.format])
+                            args.lang, args.screen, args.format, args.any_format])
     try:
         with open(args.state) as f:
             saved = json.load(f)

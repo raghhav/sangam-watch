@@ -2,8 +2,8 @@
 """
 Watch District (Chennai) for Avengers: Doomsday shows that open up.
 
-Default: PVR Sathyam, PVR Palazzo and PVR VR Mall (MS Infinity Vision 3D only),
-Kamala (any format), and Sangam (any format, only 12-3 AM shows), English, morning shows (before 12:00) on 17 Dec 2026. It alerts when a
+Default: PVR Sathyam, PVR Palazzo and PVR VR Mall, MS Infinity Vision 3D,
+English, morning shows (before 12:00) on 17 Dec 2026. It alerts when a
 matching show gets seats on sale that it didn't have before: a new show
 added, or seats released on a full one.
 
@@ -13,12 +13,9 @@ Examples:
     python tickets.py --cinema pvr --format "" --lang "" # every PVR, any format/language
     python tickets.py --test-alarm                       # fire the loud alert once to test
 
-Alerts (each one turns on only if its setting is filled in below or set
-as an environment variable):
-    NTFY_TOPIC                    ntfy push to your phone
-    PUSHOVER_USER, PUSHOVER_TOKEN Pushover emergency alarm (rings until acknowledged)
-    CALLMEBOT_USER                Telegram voice call (your @username)
-Plus a beep, desktop notification and the booking page on this computer.
+Alerts go to Telegram from your own bot (set up once with --telegram-setup),
+plus a beep and a desktop notification on this computer. Optional: a Telegram
+voice call via CallMeBot if CALLMEBOT_USER is set to your @username.
 
 Only needs Python 3 (no extra packages).
 """
@@ -39,12 +36,6 @@ import urllib.request
 import webbrowser
 from datetime import datetime, timedelta, timezone
 
-# ---- Your alert settings (environment variables override these) -------------
-NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
-PUSHOVER_USER = os.environ.get("PUSHOVER_USER", "").strip()
-PUSHOVER_TOKEN = os.environ.get("PUSHOVER_TOKEN", "").strip()
-CALLMEBOT_USER = os.environ.get("CALLMEBOT_USER", "").strip()
-# -----------------------------------------------------------------------------
 
 IST = timezone(timedelta(hours=5, minutes=30))
 MOVIE_ID = 176735
@@ -135,43 +126,103 @@ def describe(cinema, s):
 
 
 # ---------------------------------------------------------------- alerts ----
+# Telegram: your own bot sends you the alerts. Set it up once with
+#   python3 tickets.py --telegram-setup
+# which saves the bot token and your chat id in telegram.json next to this script.
+# (Environment variables TELEGRAM_TOKEN / TELEGRAM_CHAT_ID override the file.)
 
-def push(title, message, url=None, priority="urgent", tags="rotating_light"):
-    if not NTFY_TOPIC:
-        return
-    headers = {"Title": title, "Priority": priority, "Tags": tags}
+TELEGRAM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telegram.json")
+
+
+def telegram_config():
+    cfg = {}
+    try:
+        with open(TELEGRAM_FILE) as f:
+            cfg = json.load(f)
+    except Exception:
+        pass
+    token = os.environ.get("TELEGRAM_TOKEN", "").strip() or str(cfg.get("token", "")).strip()
+    chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip() or str(cfg.get("chat_id", "")).strip()
+    return token, chat
+
+
+def tg_api(token, method, payload=None, timeout=15):
+    data = json.dumps(payload or {}).encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}", data=data,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def tg_send(text, url=None, silent=False):
+    """Send a Telegram message from your bot (with a 'Book now' button if url is given)."""
+    token, chat = telegram_config()
+    if not (token and chat):
+        print("(Telegram not set up: run `python3 tickets.py --telegram-setup`)")
+        return False
+    payload = {"chat_id": chat, "text": text[:4000], "disable_web_page_preview": True,
+               "disable_notification": bool(silent)}
     if url:
-        headers["Click"] = url
-        headers["Actions"] = f"view, Book now, {url}"
+        payload["reply_markup"] = {"inline_keyboard": [[{"text": "Book now", "url": url}]]}
     try:
-        req = urllib.request.Request(f"https://ntfy.sh/{NTFY_TOPIC}",
-                                     data=message.encode("utf-8"), headers=headers, method="POST")
-        urllib.request.urlopen(req, timeout=10).read()
+        return bool(tg_api(token, "sendMessage", payload).get("ok"))
     except Exception as e:
-        print(f"(ntfy push failed: {e})")
+        print(f"(telegram message failed: {e})")
+        return False
 
 
-def pushover_emergency(title, message, url):
-    if not (PUSHOVER_USER and PUSHOVER_TOKEN):
-        return
-    body = urllib.parse.urlencode({
-        "token": PUSHOVER_TOKEN, "user": PUSHOVER_USER,
-        "title": title[:250], "message": message[:1000],
-        "priority": 2, "retry": 30, "expire": 1800,
-        "url": url, "url_title": "Book now", "sound": "persistent",
-    }).encode()
+def telegram_setup():
+    import getpass
+    print("Telegram setup\n"
+          "1. In Telegram, open @BotFather, send /newbot and follow the steps.\n"
+          "2. BotFather gives you a token like 123456789:ABC... Paste it below (it won't show as you type).\n")
+    token = getpass.getpass("Bot token: ").strip()
     try:
-        urllib.request.urlopen(urllib.request.Request(
-            "https://api.pushover.net/1/messages.json", data=body), timeout=10).read()
+        me = tg_api(token, "getMe")
     except Exception as e:
-        print(f"(pushover failed: {e})")
+        print(f"That token didn't work ({e}). Check it and try again.")
+        return 1
+    if not me.get("ok"):
+        print("That token didn't work. Check it and try again.")
+        return 1
+    username = me["result"].get("username", "")
+    print(f"\nBot found: @{username}\n3. Now open https://t.me/{username} in Telegram, press Start (or send 'hi').\n"
+          "Waiting up to 3 minutes for your message...")
+    chat = None
+    offset = None
+    end = time.time() + 180
+    while time.time() < end and not chat:
+        try:
+            upd = tg_api(token, "getUpdates", {"timeout": 20, **({"offset": offset} if offset else {})}, timeout=30)
+        except Exception:
+            time.sleep(2)
+            continue
+        for u in upd.get("result", []):
+            offset = u["update_id"] + 1
+            msg = u.get("message") or u.get("edited_message") or {}
+            if msg.get("chat", {}).get("id"):
+                chat = msg["chat"]["id"]
+    if not chat:
+        print("No message arrived. Run --telegram-setup again and message the bot.")
+        return 1
+    with open(TELEGRAM_FILE, "w") as f:
+        json.dump({"token": token, "chat_id": chat}, f)
+    try:
+        os.chmod(TELEGRAM_FILE, 0o600)
+    except OSError:
+        pass
+    ok = tg_send("✅ Ticket watcher is connected. Alerts will come here.")
+    print("Saved to telegram.json. " + ("Check Telegram: you should have a test message." if ok
+                                         else "But the test message failed - try again."))
+    return 0 if ok else 1
 
 
 def telegram_call(text):
-    if not CALLMEBOT_USER:
+    """Optional: a Telegram voice call through CallMeBot (set CALLMEBOT_USER to your @username)."""
+    user = os.environ.get("CALLMEBOT_USER", "").strip()
+    if not user:
         return
-    q = urllib.parse.urlencode({"user": CALLMEBOT_USER, "text": text,
-                                "lang": "en-GB-Standard-B", "rpt": 3})
+    q = urllib.parse.urlencode({"user": user, "text": text, "lang": "en-GB-Standard-B", "rpt": 3})
     try:
         urllib.request.urlopen(f"https://api.callmebot.com/start.php?{q}", timeout=30).read()
     except Exception as e:
@@ -206,28 +257,13 @@ def local_alert(title, message, url, open_browser=True):
 
 
 def big_alert(title, message, url, spoken, open_browser=True):
-    pushover_emergency(title, message, url)
+    """The 'seats are open' alarm: several Telegram messages, optional call, Mac beep."""
     telegram_call(spoken)
-    for _ in range(3):
-        push(title, message, url)
-        time.sleep(2)
+    for i in range(3):
+        tg_send(f"🚨 {title}\n\n{message}", url)
+        if i < 2:
+            time.sleep(2)
     local_alert(title, message, url, open_browser)
-
-
-def pushover_note(title, message, url=None):
-    """A normal (high-priority, non-repeating) Pushover message."""
-    if not (PUSHOVER_USER and PUSHOVER_TOKEN):
-        return
-    data = {"token": PUSHOVER_TOKEN, "user": PUSHOVER_USER, "title": title[:250],
-            "message": message[:1000], "priority": 1}
-    if url:
-        data.update({"url": url, "url_title": "Open"})
-    try:
-        urllib.request.urlopen(urllib.request.Request(
-            "https://api.pushover.net/1/messages.json",
-            data=urllib.parse.urlencode(data).encode()), timeout=10).read()
-    except Exception as e:
-        print(f"(pushover failed: {e})")
 
 
 # ---------------------------------------------------------------- seat picking ----
@@ -245,19 +281,19 @@ CINEMA_SLUGS = {
 }
 SEAT_PICKER_JS = r"""// Picks N side-by-side seats on a District seat map.
 // Screen is at the bottom, so the back rows are at the top.
-//   1. Only rows in the back half of the main seating (never close to the
-//      screen); `depth` (default 0.5) sets how far forward it may go.
+//   1. Any row except the `frontSkip` rows nearest the screen (default 5).
+//      Rows nearer the back come first.
 //   2. In each row, the "middle block": the block of seats crossing the row's
 //      centre line, or the blocks on either side of a centre aisle. Blocks off
 //      to one side (e.g. Kamala's Lounge rows) are never "middle". Every row is
 //      limited to the same reach from the centre as the hall's middle blocks.
-//   3. The pair closest to the centre wins, moving outward one seat at a time;
-//      between equally central pairs, the one further back wins.
+//   3. The row furthest back with a free middle pair wins; within that row the
+//      pair closest to the centre, moving outward one seat at a time.
 //   4. Couple seats sold together: one click selects the pair; never split pairs.
 //   5. If no middle pair is free: pick nothing (unless allowSide is true).
 // Returns {picked:{row, cls, seats, couple, middle, seatsFromCentre}, rows:[...]}.
-window.__pickSeats = function (nSeats, nRows, clickIt, allowSide, depth) {
-  depth = depth || 0.5;
+window.__pickSeats = function (nSeats, nRows, clickIt, allowSide, frontSkip) {
+  frontSkip = (frontSkip === undefined || frontSkip === null) ? 5 : frontSkip;
   const spans = [...document.querySelectorAll(
     'span.available, span[class*="__disable"], span[class*="__blank"]')];
   const cells = spans.map(s => {
@@ -332,15 +368,13 @@ window.__pickSeats = function (nSeats, nRows, clickIt, allowSide, depth) {
     ? median(reachRows.map(r => Math.max(r.c - r.mid[0][0].x, r.mid[0][r.mid[0].length - 1].x - r.c)))
     : hallW / 4;
 
-  // "Back half" is measured from the first row that has a middle block (side-only
-  // rows like Kamala's Lounges don't use it up) to the front row.
-  const firstMid = rows.find(r => r.mid.length) || rows[0];
-  const limitY = firstMid.y + depth * (rows[rows.length - 1].y - firstMid.y);
+  // Never the `frontSkip` rows nearest the screen.
+  const lastAllowed = rows.length - 1 - frontSkip;
 
   let best = null;
   const report = [];
   rows.forEach((r, ri) => {
-    if (r.y > limitY) return;                            // too close to the screen
+    if (ri > lastAllowed) return;                        // too close to the screen
     const midSet = new Set(r.mid.flat());
     const inZone = c => Math.abs(c.x - r.c) <= reach + r.p * 0.6;
     const midCols = [...midSet].filter(inZone).map(c => (/column (\d+)/.exec(c.label) || [])[1]).filter(Boolean);
@@ -361,7 +395,7 @@ window.__pickSeats = function (nSeats, nRows, clickIt, allowSide, depth) {
       if (!inMiddle && !allowSide) continue;
       const gx = grp.reduce((s, c) => s + c.x, 0) / grp.length;
       const fromCentre = Math.round(Math.abs(gx - r.c) / r.p);   // in seats
-      const score = (inMiddle ? 0 : 1e6) + fromCentre * 1000 + ri;  // centre first, then back rows
+      const score = (inMiddle ? 0 : 1e6) + ri * 1000 + fromCentre;  // back rows first, then centre
       if (!best || score < best.score) best = {
         score, row: r.row, cls: r.cls, fromCentre, middle: inMiddle,
         seats: grp.map(c => c.label.replace(/\s+/g, ' ').trim()), els: clickEls, couple: /[LR]/.test(tags),
@@ -425,7 +459,7 @@ const m = /Selected\s*(\d+)\s*Seats?/i.exec(document.body.innerText);
 return Math.max(a, m ? +m[1] : 0);
 """
 
-PREFERENCE = ["sathyam", "palazzo", "vr mall", "kamala", "sangam"]   # tie-break when two shows start at the same time
+PREFERENCE = ["sathyam", "palazzo", "vr mall"]   # tie-break when two shows start at the same time
 
 
 START_TIMEOUT = 100   # seconds to wait for Firefox before giving up (alerts keep working)
@@ -471,9 +505,9 @@ def cinema_url(cid, date):
 
 
 class Booker:
-    def __init__(self, seats=2, rows=5, allow_side=False, depth=0.5):
+    def __init__(self, seats=2, rows=5, allow_side=False, front_skip=5):
         self.seats, self.rows, self.driver = seats, rows, None
-        self.allow_side, self.depth = allow_side, depth
+        self.allow_side, self.front_skip = allow_side, front_skip
 
     def start(self):
         import selenium
@@ -613,12 +647,12 @@ class Booker:
         t_map = time.time()            # seat map is on screen from here
         self.close_popup_now()
         res = d.execute_script(SEAT_PICKER_JS + "\nreturn window.__pickSeats(arguments[0], arguments[1], true, arguments[2], arguments[3]);",
-                               self.seats, self.rows, self.allow_side, self.depth) or {}
+                               self.seats, self.rows, self.allow_side, self.front_skip) or {}
         if res.get("error"):
             return f"{short_cinema(cinema)} {t}: {res['error']}"
         if not res.get("picked"):
             return (f"{short_cinema(cinema)} {t}: no {self.seats} free seats together in the middle seats "
-                    f"of the back half (tab left open so you can choose)")
+                    f"(away from the front {self.front_skip} rows) - tab left open so you can choose")
         # Wait only until both seats show as selected, closing e.g. 'Introducing Best Seats' if it pops up.
         def selected_enough():
             self.close_popup_now()
@@ -729,17 +763,17 @@ def main():
     p = argparse.ArgumentParser(description="Watch District for Avengers: Doomsday shows opening")
     p.add_argument("--date", default="2026-12-17",
                    help="show date(s) YYYY-MM-DD, comma-separated (default 2026-12-17)")
-    p.add_argument("--cinema", default="sathyam,palazzo,vr mall,kamala,sangam",
-                   help='comma-separated cinema name words; "" = all (default "sathyam,palazzo,vr mall,kamala,sangam")')
+    p.add_argument("--cinema", default="sathyam,palazzo,vr mall",
+                   help='comma-separated cinema name words; "" = all (default "sathyam,palazzo,vr mall")')
     p.add_argument("--before", default="12:00", help="only shows starting before HH:MM (default 12:00)")
     p.add_argument("--time", default="", help="exact show time HH:MM (overrides --before)")
     p.add_argument("--lang", default="english", help='english / tamil / "" for all (default english)')
     p.add_argument("--format", default="infinity",
                    help='screen format word, e.g. "infinity", "imax", "3d"; "" = any (default infinity)')
-    p.add_argument("--any-format-at", default="kamala,sangam",
-                   help='cinemas where any screen format is fine (default "kamala,sangam"; "" = none)')
-    p.add_argument("--midnight-only-at", default="sangam",
-                   help='cinemas where only after-midnight shows (12:00-2:59 AM) count (default "sangam")')
+    p.add_argument("--any-format-at", default="",
+                   help='cinemas where any screen format is fine, e.g. "kamala" (default: none)')
+    p.add_argument("--midnight-only-at", default="",
+                   help='cinemas where only after-midnight shows (12:00-2:59 AM) count, e.g. "sangam" (default: none)')
     p.add_argument("--screen", default="", help="screen name word, e.g. sangam / padmam / imax")
     p.add_argument("--interval", type=float, default=2.0,
                    help="seconds between checks (default 2; each check downloads ~1 MB per language)")
@@ -749,6 +783,8 @@ def main():
     p.add_argument("--max-minutes", type=float, default=0, help="stop after N minutes (0 = never)")
     p.add_argument("--state", default="tickets_state.json",
                    help="file that remembers seat counts across restarts (default tickets_state.json)")
+    p.add_argument("--telegram-setup", action="store_true",
+                   help="connect your Telegram bot for alerts (one time), then exit")
     p.add_argument("--login", action="store_true",
                    help="open the script's Firefox so you can sign in to District once, then exit")
     p.add_argument("--try-pick", action="store_true",
@@ -762,13 +798,18 @@ def main():
     p.add_argument("--rows", type=int, default=5, help=argparse.SUPPRESS)   # no longer used
     p.add_argument("--allow-side", action="store_true",
                    help="if no middle seats are free, pick side seats instead of leaving it to you")
-    p.add_argument("--depth", type=float, default=0.5,
-                   help="how far forward it may pick: 0.5 = back half of the main seating (default)")
+    p.add_argument("--front-skip", type=int, default=5,
+                   help="never pick the N rows nearest the screen (default 5)")
     args = p.parse_args()
 
+    if args.telegram_setup:
+        return telegram_setup()
     if args.login:
         login_flow()
         return 0
+    if not all(telegram_config()):
+        print("NOTE: Telegram isn't set up yet, so you won't get phone alerts.\n"
+              "      Run `python3 tickets.py --telegram-setup` once.\n", flush=True)
     booker_box = {"booker": None, "lock": threading.Lock()}
 
     def start_booker():
@@ -780,7 +821,7 @@ def main():
 
     def _start_booker():
         try:
-            booker_box["booker"] = Booker(args.seats, args.rows, args.allow_side, args.depth).start()
+            booker_box["booker"] = Booker(args.seats, args.rows, args.allow_side, args.front_skip).start()
             print("\nFirefox is ready for seat picking (leave that window open).", flush=True)
         except Exception as e:
             print(f"\nSeat picking is off for now: couldn't start Firefox ({e}).\n"
@@ -913,8 +954,8 @@ def main():
                       flush=True)
                 if open_now:
                     summary = "\n".join(describe(c, s) for c, s in open_now[:15])
-                    push(f"Watcher started: {len(open_now)} matching shows have seats now",
-                         summary, f"{MOVIE_PAGE}?fromdate={args.dates[0]}", priority="default", tags="eyes")
+                    tg_send(f"👀 Watcher started: {len(open_now)} matching shows already have seats\n\n{summary}",
+                            f"{MOVIE_PAGE}?fromdate={args.dates[0]}", silent=True)
                 first = False
             if startup:
                 if args.test_alarm:
@@ -981,8 +1022,7 @@ def main():
                             else "Seats picked - press Proceed on your Mac")
                     msg = "\n".join(results) + ("\n\nOpen Firefox on your Mac and press Pay now before the timer runs out."
                                                if held else "\n\nOpen Firefox on your Mac, check the seats and press Proceed.")
-                    pushover_note(head, msg)
-                    push(head, msg, priority="high", tags="seat")
+                    tg_send(f"💺 {head}\n\n{msg}")
                 alarm.join(timeout=60)
             elif not first:
                 print(f"[{stamp}] watching {len(current)} shows, no new openings", end="\r", flush=True)
@@ -1001,9 +1041,8 @@ def main():
             time.sleep(backoff)
 
         if errors >= 10 and not warned:
-            push("Ticket watcher can't reach District",
-                 "10 checks in a row failed. It keeps retrying, but check manually for now.",
-                 MOVIE_PAGE, priority="high", tags="warning")
+            tg_send("⚠️ Ticket watcher can't reach District: 10 checks in a row failed. "
+                    "It keeps retrying, but check manually for now.", MOVIE_PAGE)
             warned = True
 
         time.sleep(args.interval + random.uniform(0, 0.3))

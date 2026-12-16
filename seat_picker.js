@@ -1,18 +1,18 @@
 // Picks N side-by-side seats on a District seat map.
 // Screen is at the bottom, so the back rows are at the top.
-//   1. Only rows in the back half of the main seating (never close to the
-//      screen); `depth` (default 0.5) sets how far forward it may go.
+//   1. Any row except the `frontSkip` rows nearest the screen (default 5).
+//      Rows nearer the back come first.
 //   2. In each row, the "middle block": the block of seats crossing the row's
 //      centre line, or the blocks on either side of a centre aisle. Blocks off
 //      to one side (e.g. Kamala's Lounge rows) are never "middle". Every row is
 //      limited to the same reach from the centre as the hall's middle blocks.
-//   3. The pair closest to the centre wins, moving outward one seat at a time;
-//      between equally central pairs, the one further back wins.
+//   3. The row furthest back with a free middle pair wins; within that row the
+//      pair closest to the centre, moving outward one seat at a time.
 //   4. Couple seats sold together: one click selects the pair; never split pairs.
 //   5. If no middle pair is free: pick nothing (unless allowSide is true).
 // Returns {picked:{row, cls, seats, couple, middle, seatsFromCentre}, rows:[...]}.
-window.__pickSeats = function (nSeats, nRows, clickIt, allowSide, depth) {
-  depth = depth || 0.5;
+window.__pickSeats = function (nSeats, nRows, clickIt, allowSide, frontSkip) {
+  frontSkip = (frontSkip === undefined || frontSkip === null) ? 5 : frontSkip;
   const spans = [...document.querySelectorAll(
     'span.available, span[class*="__disable"], span[class*="__blank"]')];
   const cells = spans.map(s => {
@@ -87,15 +87,13 @@ window.__pickSeats = function (nSeats, nRows, clickIt, allowSide, depth) {
     ? median(reachRows.map(r => Math.max(r.c - r.mid[0][0].x, r.mid[0][r.mid[0].length - 1].x - r.c)))
     : hallW / 4;
 
-  // "Back half" is measured from the first row that has a middle block (side-only
-  // rows like Kamala's Lounges don't use it up) to the front row.
-  const firstMid = rows.find(r => r.mid.length) || rows[0];
-  const limitY = firstMid.y + depth * (rows[rows.length - 1].y - firstMid.y);
+  // Never the `frontSkip` rows nearest the screen.
+  const lastAllowed = rows.length - 1 - frontSkip;
 
   let best = null;
   const report = [];
   rows.forEach((r, ri) => {
-    if (r.y > limitY) return;                            // too close to the screen
+    if (ri > lastAllowed) return;                        // too close to the screen
     const midSet = new Set(r.mid.flat());
     const inZone = c => Math.abs(c.x - r.c) <= reach + r.p * 0.6;
     const midCols = [...midSet].filter(inZone).map(c => (/column (\d+)/.exec(c.label) || [])[1]).filter(Boolean);
@@ -116,7 +114,7 @@ window.__pickSeats = function (nSeats, nRows, clickIt, allowSide, depth) {
       if (!inMiddle && !allowSide) continue;
       const gx = grp.reduce((s, c) => s + c.x, 0) / grp.length;
       const fromCentre = Math.round(Math.abs(gx - r.c) / r.p);   // in seats
-      const score = (inMiddle ? 0 : 1e6) + fromCentre * 1000 + ri;  // centre first, then back rows
+      const score = (inMiddle ? 0 : 1e6) + ri * 1000 + fromCentre;  // back rows first, then centre
       if (!best || score < best.score) best = {
         score, row: r.row, cls: r.cls, fromCentre, middle: inMiddle,
         seats: grp.map(c => c.label.replace(/\s+/g, ' ').trim()), els: clickEls, couple: /[LR]/.test(tags),

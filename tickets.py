@@ -947,7 +947,7 @@ class Booker:
         keys = [f"{b['cls']}|{b['row']}|{c}" for c in b["cols"]]
         return self._finish_hold(what, keys)
 
-    def rehold(self, cinema, s, keys, what, give_up_after=90):
+    def rehold(self, cinema, s, keys, what, give_up_after=300):
         """The hold ran out: open the seat map again and take the same seats the moment
         District frees them. Returns (ok, message, info)."""
         d = self._checker_tab()
@@ -965,7 +965,10 @@ class Booker:
             st = r.get("st") or []
             last = ", ".join(st)
             if "taken" in st:
-                return False, f"{what}: someone else took them ({last})", None
+                # Right after a hold ends District can keep the seats locked for a while
+                # before freeing them, so keep trying until give_up_after.
+                time.sleep(2)
+                continue
             if st and all(x == "mine" for x in st):
                 # District still shows them as ours. Give it a little time to let the old
                 # hold go; after that, Proceed - and only count it if the timer is fresh.
@@ -983,7 +986,7 @@ class Booker:
                 if ok:
                     return self._finish_hold(what, keys)
             time.sleep(1)
-        return False, f"{what}: couldn't get them back in {give_up_after}s ({last})", None
+        return False, f"{what}: couldn't get them back within {give_up_after // 60} min (someone else took them, or District kept them locked: {last})", None
 
     def tab_url(self, handle):
         """URL of a tab we opened (None if it's gone)."""

@@ -17,3 +17,9 @@ District blocks GitHub-hosted runners (HTTP 403), so run it on your own computer
 When 2 seats side by side free up in those rows it selects them, presses Proceed and stops at
 "Review your booking" (it never presses Pay now), then sends a Telegram alert. Change the show with
 --sw-cinema / --sw-date / --sw-time / --sw-format and the rows with --sw-rows "ELITE:A-I,PREMIUM:A-J".
+
+Telegram buttons under every "SEATS HELD" message:
+- **Skip these seats**: drop them and look for other seats (the old hold just runs out).
+- **Keep holding**: when the ~7-minute timer ends, select the same seats again straight away.
+- **Book now (District)**: opens the cinema page on your phone; the held seats show as selected for your account.
+- **Paid - stop watching**: stops the script. You can also send /skip, /hold or /stop to the bot.

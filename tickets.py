@@ -154,21 +154,75 @@ def tg_api(token, method, payload=None, timeout=15):
         return json.loads(resp.read().decode())
 
 
-def tg_send(text, url=None, silent=False):
-    """Send a Telegram message from your bot (with a 'Book now' button if url is given)."""
+def tg_send(text, url=None, silent=False, buttons=None):
+    """Send a Telegram message from your bot (with a 'Book now' button if url is given).
+    buttons: rows of {"text":..., "callback_data":...} or {"text":..., "url":...}."""
     token, chat = telegram_config()
     if not (token and chat):
         print("(Telegram not set up: run `python3 tickets.py --telegram-setup`)")
         return False
     payload = {"chat_id": chat, "text": text[:4000], "disable_web_page_preview": True,
                "disable_notification": bool(silent)}
-    if url:
+    if buttons:
+        payload["reply_markup"] = {"inline_keyboard": buttons}
+    elif url:
         payload["reply_markup"] = {"inline_keyboard": [[{"text": "Book now", "url": url}]]}
     try:
         return bool(tg_api(token, "sendMessage", payload).get("ok"))
     except Exception as e:
         print(f"(telegram message failed: {e})")
         return False
+
+
+class TelegramButtons:
+    """Listens (in the background) for presses of the buttons under the bot's messages,
+    and for the text commands /skip /hold /stop. Commands land in self.q."""
+    def __init__(self):
+        import queue
+        self.q = queue.Queue()
+        self.token, self.chat = telegram_config()
+        self.offset = None
+        if self.token and self.chat:
+            try:   # forget presses from before this run
+                r = tg_api(self.token, "getUpdates", {"offset": -1, "timeout": 0})
+                if r.get("result"):
+                    self.offset = r["result"][-1]["update_id"] + 1
+            except Exception:
+                pass
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            try:
+                r = tg_api(self.token, "getUpdates",
+                           {"offset": self.offset, "timeout": 20,
+                            "allowed_updates": ["callback_query", "message"]}, timeout=30)
+                for u in r.get("result", []):
+                    self.offset = u["update_id"] + 1
+                    cq = u.get("callback_query")
+                    if cq and str(cq.get("message", {}).get("chat", {}).get("id")) == str(self.chat):
+                        data = cq.get("data", "")
+                        reply = {"skip": "Skipping these seats", "hold": "OK, I'll keep holding them",
+                                 "stop": "Stopping the watcher"}.get(data.split(":")[0], "OK")
+                        try:
+                            tg_api(self.token, "answerCallbackQuery",
+                                   {"callback_query_id": cq["id"], "text": reply})
+                        except Exception:
+                            pass
+                        self.q.put(data)
+                    m = u.get("message")
+                    if m and str(m.get("chat", {}).get("id")) == str(self.chat):
+                        cmd = (m.get("text") or "").strip().lower().lstrip("/")
+                        if cmd in ("skip", "hold", "stop"):
+                            self.q.put(cmd)
+            except Exception:
+                time.sleep(5)
+
+    def get(self):
+        out = []
+        while not self.q.empty():
+            out.append(self.q.get())
+        return out
 
 
 def telegram_setup():
@@ -503,7 +557,7 @@ def find_local_firefox_parts():
 
 PAIR_JS = r"""
 // Find N free seats side by side in the given classes/rows; optionally click them.
-const spec = arguments[0], clickIt = arguments[1], n = arguments[2] || 2;
+const spec = arguments[0], clickIt = arguments[1], n = arguments[2] || 2, skipSeats = arguments[3] || [];
 const norm = v => String(v || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
 const all = [...document.querySelectorAll('span.available, span[class*="__disable"]')].map(s => {
   const r = s.getBoundingClientRect(), lab = s.getAttribute('aria-label') || '';
@@ -535,6 +589,7 @@ for (const k in byRow) {
   for (let i = 0; i + n <= a.length; i++) {
     const g = a.slice(i, i + n);
     if (!g.every(c => c.free)) continue;
+    if (g.some(c => skipSeats.includes(c.cls + '|' + c.row + '|' + c.col))) continue;
     let ok = true;
     for (let j = 1; j < g.length; j++) if (g[j].col !== g[j - 1].col + 1 || g[j].x - g[j - 1].x > pitch * 1.5) ok = false;
     if (!ok) continue;
@@ -552,6 +607,35 @@ if (best && clickIt) best.clicks.forEach(c => { c.el.scrollIntoView({ block: 'ce
 return { count: pairs.length, freeCount,
          best: best ? { cls: best.cls, row: best.row, cols: best.cols, printed: best.printed } : null,
          list: pairs.slice(0, 6).map(p => p.cls + ' ' + p.row + ' ' + (p.printed.join('-') || p.cols.join('-'))) };
+"""
+
+
+SAME_SEATS_JS = r"""
+// Look at specific seats ['CLS|ROW|COL', ...]: are they free, still ours (selected), or taken?
+const want = arguments[0], clickIt = arguments[1];
+const norm = v => String(v || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+const found = {};
+for (const s of document.querySelectorAll('span.available, span[class*="__disable"]')) {
+  const lab = s.getAttribute('aria-label') || '';
+  const key = ((/class ([^,]+),/.exec(lab) || [])[1] || '').trim().toUpperCase() + '|' +
+              norm((/row ([^,]+),/.exec(lab) || [])[1]) + '|' + ((/column (\d+)/.exec(lab) || [])[1] || '');
+  if (want.includes(key)) found[key] = s;
+}
+const st = want.map(k => { const s = found[k]; if (!s) return 'missing';
+  if (!s.classList.contains('available')) return 'taken';
+  return (/__active/.test(s.className) || /^selected/i.test(s.getAttribute('aria-label') || '')) ? 'mine' : 'free'; });
+let clicked = 0;
+if (clickIt && st.every(x => x === 'free')) {
+  for (const k of want) { const s = found[k];
+    if (/__rightGroupSeat/.test(s.className)) continue;     // couple seat: the left half selects both
+    s.scrollIntoView({ block: 'center' }); s.click(); clicked++; }
+}
+return { st, clicked };
+"""
+
+HOLD_TIMER_JS = r"""
+const m = /complete your booking in\s*(\d+):(\d+)/i.exec(document.body.innerText || '');
+return m ? (+m[1]) * 60 + (+m[2]) : null;
 """
 
 
@@ -815,22 +899,42 @@ class Booker:
             time.sleep(0.1)
         return f"didn't reach the review page (last step: {last or 'none'})"
 
-    def grab_pair(self, cinema, s, spec):
-        """Seat-watch: in a dedicated tab, open the show, look for 2 free seats together in
-        the chosen rows; if found select them and go to 'Review your booking'."""
+    def _checker_tab(self):
         self.ensure()
         d = self.driver
         if getattr(self, "checker", None) not in d.window_handles:
             d.switch_to.new_window("tab")
             self.checker = d.current_window_handle
         d.switch_to.window(self.checker)
+        return d
+
+    def _finish_hold(self, what, keys):
+        """Seats are selected in the checker tab: Proceed to 'Review your booking'."""
+        d = self.driver
+        held = self.proceed_to_review()
+        info = {"keys": keys, "what": what, "tab": d.current_window_handle, "secs": 420}
+        if "held" in held:
+            try:
+                secs = self._wait(lambda: d.execute_script(HOLD_TIMER_JS), 3)
+                if secs:
+                    info["secs"] = int(secs)
+            except Exception:
+                pass
+        self.checker = None            # keep this tab as it is; next check uses a fresh tab
+        return ("held" in held), f"{what} -> {held}", info
+
+    def grab_pair(self, cinema, s, spec, skip_seats=()):
+        """Seat-watch: in a dedicated tab, open the show, look for N free seats together in
+        the chosen rows; if found select them and go to 'Review your booking'.
+        Returns (ok, message, info)."""
+        d = self._checker_tab()
         err = self.open_show(cinema, s)
         if err:
-            return False, err
+            return False, err, None
         self.close_popup_now()
-        res = d.execute_script(PAIR_JS, spec, True, self.seats) or {}
+        res = d.execute_script(PAIR_JS, spec, True, self.seats, list(skip_seats)) or {}
         if not res.get("best"):
-            return False, f"no {self.seats} free seats together in those rows (free: {res.get('freeCount')})"
+            return False, f"no {self.seats} free seats together in those rows (free: {res.get('freeCount')})", None
         def selected_enough():
             self.close_popup_now()
             return d.execute_script(SELECTED_JS) >= self.seats and self.seats
@@ -839,10 +943,69 @@ class Booker:
         seats = "-".join(x for x in b["printed"] if x) or "-".join(map(str, b["cols"]))
         what = f"{b['cls'].title()} row {b['row']} seats {seats}"
         if n_sel < self.seats:
-            return False, f"found {what} but they didn't stay selected (someone else got them?)"
-        held = self.proceed_to_review()
-        self.checker = None            # keep this tab as it is; next check uses a fresh tab
-        return ("held" in held), f"{what} -> {held}"
+            return False, f"found {what} but they didn't stay selected (someone else got them?)", None
+        keys = [f"{b['cls']}|{b['row']}|{c}" for c in b["cols"]]
+        return self._finish_hold(what, keys)
+
+    def rehold(self, cinema, s, keys, what, give_up_after=90):
+        """The hold ran out: open the seat map again and take the same seats the moment
+        District frees them. Returns (ok, message, info)."""
+        d = self._checker_tab()
+        start = time.time()
+        end = start + give_up_after
+        last = None
+        while time.time() < end:
+            err = self.open_show(cinema, s)
+            if err:
+                last = err
+                time.sleep(1)
+                continue
+            self.close_popup_now()
+            r = d.execute_script(SAME_SEATS_JS, keys, True) or {}
+            st = r.get("st") or []
+            last = ", ".join(st)
+            if "taken" in st:
+                return False, f"{what}: someone else took them ({last})", None
+            if st and all(x == "mine" for x in st):
+                # District still shows them as ours. Give it a little time to let the old
+                # hold go; after that, Proceed - and only count it if the timer is fresh.
+                if time.time() - start < 25:
+                    time.sleep(2)
+                    continue
+                ok, msg, info = self._finish_hold(what, keys)
+                if ok and info and info["secs"] > 60:
+                    return ok, msg, info
+                d = self._checker_tab()
+                time.sleep(2)
+                continue
+            if r.get("clicked"):
+                ok = self._wait(lambda: d.execute_script(SELECTED_JS) >= len(keys), 4)
+                if ok:
+                    return self._finish_hold(what, keys)
+            time.sleep(1)
+        return False, f"{what}: couldn't get them back in {give_up_after}s ({last})", None
+
+    def tab_url(self, handle):
+        """URL of a tab we opened (None if it's gone)."""
+        d = self.driver
+        try:
+            cur = d.current_window_handle
+            d.switch_to.window(handle)
+            u = d.current_url
+            d.switch_to.window(cur)
+            return u
+        except Exception:
+            return None
+
+    def close_tab(self, handle):
+        d = self.driver
+        try:
+            if handle in d.window_handles and len(d.window_handles) > 1:
+                d.switch_to.window(handle)
+                d.close()
+                d.switch_to.window(d.window_handles[-1])
+        except Exception:
+            pass
 
     def bring_to_front(self):
         if platform.system() == "Darwin":
@@ -875,26 +1038,122 @@ def try_pick_flow(booker, show):
 
 def seat_watch_main(args):
     """Watch one show (default: Sathyam, today 1:10 PM, Infinity Vision 3D) for N seats
-    together in the chosen rows; grab them and stop at 'Review your booking'."""
+    together in the chosen rows; grab them and stop at 'Review your booking'.
+    Telegram buttons under the 'held' message: Skip these seats / Keep holding / Book now / Paid - stop."""
     spec = parse_row_spec(args.sw_rows)
     show_at = datetime.strptime(f"{args.sw_date} {args.sw_time}", "%Y-%m-%d %I:%M %p").replace(tzinfo=IST)
     rows_txt = ", ".join(f"{k.title()} {v[0]}-{v[-1]}" for k, v in spec.items())
     label = f"{args.sw_cinema.title()} {args.sw_date} {args.sw_time} {args.sw_lang} {args.sw_format}"
     print(f"Seat watch: {label} | {args.seats} seats together in {rows_txt}")
-    print(f"Checking every {args.interval:g}s. Ctrl+C to stop (stop it after you've paid).\n", flush=True)
+    print(f"Checking every {args.interval:g}s. Ctrl+C to stop (or tap 'Paid - stop' in Telegram).\n", flush=True)
     if not all(telegram_config()):
         print("NOTE: Telegram isn't set up, so you won't get phone alerts (run --telegram-setup).\n")
+    tg = TelegramButtons()
 
     booker = Booker(args.seats).start()
     print("Firefox is ready (leave that window open).\n", flush=True)
 
-    fmt, last_counts, last_check, hold_until, errors = None, None, 0, 0, 0
+    fmt, last_counts, last_check, errors = None, None, 0, 0
+    held = None            # {"keys","what","tab","expires","keep","n","id"}
+    skip_seats = set()
+    hold_no = 0
+    show = None            # (cinema, session) of the watched show
+
+    def hold_buttons(h):
+        book_url = cinema_url(show[1].get("cid"), args.sw_date) if show else MOVIE_PAGE
+        return [[{"text": "⏭ Skip these seats", "callback_data": f"skip:{h['id']}"},
+                 {"text": "🔁 Keep holding", "callback_data": f"hold:{h['id']}"}],
+                [{"text": "📱 Book now (District)", "url": book_url}],
+                [{"text": "✅ Paid - stop watching", "callback_data": "stop"}]]
+
+    def announce(h, head, times=3):
+        left = max(0, int(h["expires"] - time.time()))
+        txt = (f"💺 {head}\n{label}\n{h['what']}\nHeld for {left // 60}:{left % 60:02d} "
+               f"(until {datetime.fromtimestamp(h['expires'], IST).strftime('%I:%M:%S %p')}).\n\n"
+               "Laptop: press Pay now in Firefox.\n"
+               "Phone: tap Book now, open the "
+               f"{args.sw_time} show - the same seats should already be selected for your account - then Proceed and pay.\n"
+               + ("Keep holding is ON: when the timer ends I'll grab the same seats again."
+                  if h.get("keep") else "Tap Keep holding if you can't pay before the timer ends."))
+        for i in range(times):
+            tg_send(txt, buttons=hold_buttons(h))
+            if i < times - 1:
+                time.sleep(2)
+
     tg_send(f"👀 Seat watch started: {label}\nLooking for {args.seats} seats together in {rows_txt}.", silent=True)
     while True:
         if now_ist() > show_at:
             print("Show time has passed. Stopping.")
             return 0
         stamp = now_ist().strftime("%H:%M:%S")
+
+        # ---- button presses from Telegram
+        for cmd in tg.get():
+            kind, _, hid = cmd.partition(":")
+            if kind == "stop":
+                print(f"\n[{stamp}] 'Paid - stop' pressed in Telegram. Stopping.")
+                tg_send("✅ Seat watch stopped. Enjoy the movie!")
+                return 0
+            if not held or (hid and hid != str(held["id"])):
+                tg_send("That button is from an older hold; nothing is held right now." if not held
+                        else "That button is from an older hold - use the buttons on the latest message.")
+                continue
+            if kind == "skip":
+                skip_seats.update(held["keys"])
+                print(f"\n[{stamp}] Skip pressed: dropping {held['what']}, searching again", flush=True)
+                tg_send(f"⏭ Skipped {held['what']}. Looking for other seats.\n"
+                        "(The old hold just runs out on its own.)")
+                held = None
+                last_counts = None          # check the seat map straight away
+            elif kind == "hold":
+                held["keep"] = True
+                at = datetime.fromtimestamp(held["expires"], IST).strftime("%I:%M:%S %p")
+                print(f"\n[{stamp}] Keep holding ON for {held['what']} (re-grab at {at})", flush=True)
+                tg_send(f"🔁 Keep holding is ON for {held['what']}.\nWhen the timer ends at {at} "
+                        "I'll select the same seats again straight away and send you a new message.\n"
+                        "Tap '✅ Paid - stop watching' once you've paid.")
+
+        # ---- an active hold: has the user moved on to paying? has the timer ended?
+        if held:
+            url = booker.tab_url(held["tab"]) or ""
+            if url and "district.in" not in url:
+                print(f"\n[{stamp}] The held tab left District (payment page?). Pausing.", flush=True)
+                tg_send(f"💳 Looks like you're paying for {held['what']} on the laptop. "
+                        "I've stopped watching. Start the script again if you need to.")
+                return 0
+            if time.time() >= held["expires"]:
+                if held.get("keep") and show:
+                    print(f"\n[{stamp}] Hold timer ended; grabbing {held['what']} again...", flush=True)
+                    t0 = time.time()
+                    ok, msg, info = booker.rehold(show[0], show[1], held["keys"], held["what"])
+                    print(f"[{now_ist().strftime('%H:%M:%S')}] {msg}  [{time.time() - t0:.1f}s]", flush=True)
+                    if ok:
+                        booker.close_tab(held["tab"])
+                        hold_no += 1
+                        held = {**held, "tab": info["tab"], "expires": time.time() + info["secs"] + 1,
+                                "id": hold_no, "n": held.get("n", 1) + 1}
+                        announce(held, f"Seats HELD AGAIN (hold #{held['n']})", times=1)
+                    else:
+                        tg_send(f"⚠️ {msg}\nLooking for other seats now.\n"
+                                "(If you already paid on your phone, tap the button below.)",
+                                buttons=[[{"text": "✅ Paid - stop watching", "callback_data": "stop"}]])
+                        held = None
+                        last_counts = None
+                else:
+                    print(f"\n[{stamp}] Hold for {held['what']} ran out; looking again", flush=True)
+                    tg_send(f"⌛ The hold on {held['what']} ran out. Looking for seats again.")
+                    held = None
+                    last_counts = None
+                if held:
+                    continue
+            else:
+                left = int(held["expires"] - time.time())
+                print(f"[{stamp}] holding {held['what']} - {left // 60}:{left % 60:02d} left"
+                      + (" (keep holding ON)" if held.get("keep") else ""), end="\r", flush=True)
+                time.sleep(1)
+                continue
+
+        # ---- normal watching
         try:
             if fmt is None:
                 fmt = next((f for lang, f in language_formats(fetch_page(args.sw_date))
@@ -911,6 +1170,7 @@ def seat_watch_main(args):
             if not found:
                 print(f"[{stamp}] show not listed right now", end="\r", flush=True)
             else:
+                show = found
                 cinema, s = found
                 counts = {str(a.get("label", "")).upper(): a.get("sAvail", 0) for a in s.get("areas") or []}
                 mine = {k: counts.get(k, 0) for k in spec}
@@ -922,19 +1182,21 @@ def seat_watch_main(args):
                           end="\r", flush=True)
                 enough = any(v >= args.seats for v in mine.values())
                 due = (mine != last_counts) or (time.time() - last_check > args.sw_recheck)
-                if enough and due and time.time() > hold_until:
+                if enough and due:
                     last_check = time.time()
                     t0 = time.time()
-                    ok, msg = booker.grab_pair(cinema, s, spec)
+                    ok, msg, info = booker.grab_pair(cinema, s, spec, skip_seats)
                     print(f"\n[{stamp}] {msg}  [{time.time() - t0:.1f}s]", flush=True)
                     if ok:
                         booker.bring_to_front()
                         local_alert("Seats HELD - pay now", msg, MOVIE_PAGE, open_browser=False)
-                        for i in range(3):
-                            tg_send(f"💺 {label}\nSEATS HELD (~7 min): {msg}\n\nOpen Firefox on your Mac and press Pay now.")
-                            if i < 2:
-                                time.sleep(2)
-                        hold_until = time.time() + 8 * 60    # don't grab again while this hold runs
+                        hold_no += 1
+                        held = {"keys": info["keys"], "what": info["what"], "tab": info["tab"],
+                                "expires": time.time() + info["secs"] + 1, "keep": False,
+                                "id": hold_no, "n": 1}
+                        announce(held, "SEATS HELD")
+                        last_counts = mine
+                        continue
                     elif msg.startswith("found"):
                         tg_send(f"⚠️ {label}\n{msg}")
                 last_counts = mine
@@ -947,9 +1209,8 @@ def seat_watch_main(args):
             print(f"\n[{stamp}] error: {e}; retrying", flush=True)
             time.sleep(min(30, 2 * errors))
         if errors == 10:
-            tg_send(f"⚠️ Seat watch can't reach District (10 checks failed). It keeps retrying.")
+            tg_send("⚠️ Seat watch can't reach District (10 checks failed). It keeps retrying.")
         time.sleep(args.interval + random.uniform(0, 0.3))
-
 
 # ---------------------------------------------------------------- main ----
 

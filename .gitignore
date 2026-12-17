@@ -5,3 +5,4 @@ district_firefox_profile/
 geckodriver.log
 __pycache__/
 telegram.json
+seatwatch_firefox_profile/

@@ -272,6 +272,8 @@ def big_alert(title, message, url, spoken, open_browser=True):
 # tab, picks seats with the rule below and STOPS before Proceed/Pay.
 
 PROFILE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "district_firefox_profile")
+# The seat watcher runs its own Firefox (name must not start with the one above).
+SEATWATCH_PROFILE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seatwatch_firefox_profile")
 CINEMA_SLUGS = {
     1022244: "pvr-sathyam-royapettah-chennai",
     1022274: "pvr-palazzo-the-nexus-vijaya-mall-chennai",
@@ -499,6 +501,79 @@ def find_local_firefox_parts():
     return driver, binary
 
 
+PAIR_JS = r"""
+// Find N free seats side by side in the given classes/rows; optionally click them.
+const spec = arguments[0], clickIt = arguments[1], n = arguments[2] || 2;
+const norm = v => String(v || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+const all = [...document.querySelectorAll('span.available, span[class*="__disable"]')].map(s => {
+  const r = s.getBoundingClientRect(), lab = s.getAttribute('aria-label') || '';
+  return {
+    el: s, x: r.left + r.width / 2, y: Math.round(r.top + r.height / 2),
+    cls: ((/class ([^,]+),/.exec(lab) || [])[1] || '').trim().toUpperCase(),
+    row: norm((/row ([^,]+),/.exec(lab) || [])[1]),
+    col: +((/column (\d+)/.exec(lab) || [])[1] || 0),
+    free: s.classList.contains('available') && !/__active/.test(s.className) && !/^selected/i.test(lab),
+    grp: /__leftGroupSeat/.test(s.className) ? 'L' : (/__rightGroupSeat/.test(s.className) ? 'R' : ''),
+    txt: (s.innerText || '').trim()
+  };
+}).filter(c => c.cls && c.row && c.col);
+const byRow = {};
+for (const c of all) (byRow[c.cls + '|' + c.row] = byRow[c.cls + '|' + c.row] || []).push(c);
+const gaps = [];
+for (const k in byRow) { const a = byRow[k].sort((p, q) => p.col - q.col);
+  for (let i = 1; i < a.length; i++) if (a[i].col === a[i - 1].col + 1) gaps.push(a[i].x - a[i - 1].x); }
+gaps.sort((a, b) => a - b);
+const pitch = gaps.length ? gaps[Math.floor(gaps.length / 2)] : 30;
+const xs = all.map(c => c.x), centre = (Math.min(...xs) + Math.max(...xs)) / 2;
+const ys = [...new Set(all.map(c => c.y))].sort((a, b) => a - b);
+const freeCount = {}, pairs = [];
+for (const k in byRow) {
+  const [cls, row] = k.split('|');
+  if (!spec[cls] || !spec[cls].includes(row)) continue;
+  const a = byRow[k].sort((p, q) => p.col - q.col);
+  freeCount[cls] = (freeCount[cls] || 0) + a.filter(c => c.free).length;
+  for (let i = 0; i + n <= a.length; i++) {
+    const g = a.slice(i, i + n);
+    if (!g.every(c => c.free)) continue;
+    let ok = true;
+    for (let j = 1; j < g.length; j++) if (g[j].col !== g[j - 1].col + 1 || g[j].x - g[j - 1].x > pitch * 1.5) ok = false;
+    if (!ok) continue;
+    const tags = g.map(c => c.grp).join('');
+    let clicks;
+    if (!/[LR]/.test(tags)) clicks = g; else if (/^(LR)+$/.test(tags)) clicks = g.filter(c => c.grp === 'L'); else continue;
+    const gx = g.reduce((s, c) => s + c.x, 0) / g.length;
+    pairs.push({ cls, row, cols: g.map(c => c.col), printed: g.map(c => c.txt),
+                 rank: ys.indexOf(g[0].y) * 1000 + Math.abs(gx - centre) / pitch, clicks });
+  }
+}
+pairs.sort((a, b) => a.rank - b.rank);   // rows nearer the back first, then nearest the centre
+const best = pairs[0];
+if (best && clickIt) best.clicks.forEach(c => { c.el.scrollIntoView({ block: 'center' }); c.el.click(); });
+return { count: pairs.length, freeCount,
+         best: best ? { cls: best.cls, row: best.row, cols: best.cols, printed: best.printed } : null,
+         list: pairs.slice(0, 6).map(p => p.cls + ' ' + p.row + ' ' + (p.printed.join('-') || p.cols.join('-'))) };
+"""
+
+
+def parse_row_spec(text):
+    """'ELITE:A-I,PREMIUM:A-J' -> {'ELITE': ['A',...,'I'], 'PREMIUM': ['A',...,'J']}"""
+    spec = {}
+    for part in text.split(","):
+        if ":" not in part:
+            continue
+        cls, rows = part.split(":", 1)
+        out = []
+        for chunk in rows.split("+"):
+            chunk = chunk.strip().upper()
+            if "-" in chunk:
+                a, b = chunk.split("-", 1)
+                out += [chr(c) for c in range(ord(a), ord(b) + 1)]
+            elif chunk:
+                out.append(chunk)
+        spec[cls.strip().upper()] = out
+    return spec
+
+
 def cinema_url(cid, date):
     slug = CINEMA_SLUGS.get(int(cid), "cinema")
     return f"https://www.district.in/movies/{slug}-CD{cid}?fromdate={date}"
@@ -592,11 +667,19 @@ class Booker:
 
     def open_and_pick(self, cinema, s):
         """Open one show in a new tab and pick seats. Returns a short text result."""
-        from selenium.webdriver.common.by import By
         self.last_ok = False
         self.ensure()
+        self.driver.switch_to.new_window("tab")
+        err = self.open_show(cinema, s)
+        if err:
+            return err
+        return self._pick_on_map(cinema, s)
+
+    def open_show(self, cinema, s):
+        """In the current tab: open the cinema page, click the show, wait for the seat map.
+        Returns None when the seat map is on screen, else a short error text."""
+        from selenium.webdriver.common.by import By
         d = self.driver
-        d.switch_to.new_window("tab")
         date = s.get("showDate")
         sid = str(s.get("sid"))
         t = s.get("showTimeText")
@@ -643,7 +726,11 @@ class Booker:
             return f"{short_cinema(cinema)} {t}: District says booking is closed/unavailable right now"
         if not state:
             return f"{short_cinema(cinema)} {t}: seat map didn't load"
+        return None
 
+    def _pick_on_map(self, cinema, s):
+        d = self.driver
+        t = s.get("showTimeText")
         t_map = time.time()            # seat map is on screen from here
         self.close_popup_now()
         res = d.execute_script(SEAT_PICKER_JS + "\nreturn window.__pickSeats(arguments[0], arguments[1], true, arguments[2], arguments[3]);",
@@ -728,6 +815,35 @@ class Booker:
             time.sleep(0.1)
         return f"didn't reach the review page (last step: {last or 'none'})"
 
+    def grab_pair(self, cinema, s, spec):
+        """Seat-watch: in a dedicated tab, open the show, look for 2 free seats together in
+        the chosen rows; if found select them and go to 'Review your booking'."""
+        self.ensure()
+        d = self.driver
+        if getattr(self, "checker", None) not in d.window_handles:
+            d.switch_to.new_window("tab")
+            self.checker = d.current_window_handle
+        d.switch_to.window(self.checker)
+        err = self.open_show(cinema, s)
+        if err:
+            return False, err
+        self.close_popup_now()
+        res = d.execute_script(PAIR_JS, spec, True, self.seats) or {}
+        if not res.get("best"):
+            return False, f"no {self.seats} free seats together in those rows (free: {res.get('freeCount')})"
+        def selected_enough():
+            self.close_popup_now()
+            return d.execute_script(SELECTED_JS) >= self.seats and self.seats
+        n_sel = self._wait(selected_enough, 4) or d.execute_script(SELECTED_JS)
+        b = res["best"]
+        seats = "-".join(x for x in b["printed"] if x) or "-".join(map(str, b["cols"]))
+        what = f"{b['cls'].title()} row {b['row']} seats {seats}"
+        if n_sel < self.seats:
+            return False, f"found {what} but they didn't stay selected (someone else got them?)"
+        held = self.proceed_to_review()
+        self.checker = None            # keep this tab as it is; next check uses a fresh tab
+        return ("held" in held), f"{what} -> {held}"
+
     def bring_to_front(self):
         if platform.system() == "Darwin":
             subprocess.Popen(["osascript", "-e", 'tell application "Firefox" to activate'])
@@ -757,6 +873,84 @@ def try_pick_flow(booker, show):
     input("Press Enter here to close the test (unselect the seats in Firefox if you like)... ")
 
 
+def seat_watch_main(args):
+    """Watch one show (default: Sathyam, today 1:10 PM, Infinity Vision 3D) for N seats
+    together in the chosen rows; grab them and stop at 'Review your booking'."""
+    spec = parse_row_spec(args.sw_rows)
+    show_at = datetime.strptime(f"{args.sw_date} {args.sw_time}", "%Y-%m-%d %I:%M %p").replace(tzinfo=IST)
+    rows_txt = ", ".join(f"{k.title()} {v[0]}-{v[-1]}" for k, v in spec.items())
+    label = f"{args.sw_cinema.title()} {args.sw_date} {args.sw_time} {args.sw_lang} {args.sw_format}"
+    print(f"Seat watch: {label} | {args.seats} seats together in {rows_txt}")
+    print(f"Checking every {args.interval:g}s. Ctrl+C to stop (stop it after you've paid).\n", flush=True)
+    if not all(telegram_config()):
+        print("NOTE: Telegram isn't set up, so you won't get phone alerts (run --telegram-setup).\n")
+
+    booker = Booker(args.seats).start()
+    print("Firefox is ready (leave that window open).\n", flush=True)
+
+    fmt, last_counts, last_check, hold_until, errors = None, None, 0, 0, 0
+    tg_send(f"👀 Seat watch started: {label}\nLooking for {args.seats} seats together in {rows_txt}.", silent=True)
+    while True:
+        if now_ist() > show_at:
+            print("Show time has passed. Stopping.")
+            return 0
+        stamp = now_ist().strftime("%H:%M:%S")
+        try:
+            if fmt is None:
+                fmt = next((f for lang, f in language_formats(fetch_page(args.sw_date))
+                            if args.sw_lang.lower() in (lang or "").lower()), None)
+            st = fetch_page(args.sw_date, fmt)
+            found = None
+            for cinema, s in sessions_from(st):
+                if (args.sw_cinema.lower() in cinema.lower() and s.get("showDate") == args.sw_date
+                        and s.get("showTimeText") == args.sw_time
+                        and args.sw_format.lower() in str(s.get("scrnFmt", "")).lower()):
+                    found = (cinema, s)
+                    break
+            errors = 0
+            if not found:
+                print(f"[{stamp}] show not listed right now", end="\r", flush=True)
+            else:
+                cinema, s = found
+                counts = {str(a.get("label", "")).upper(): a.get("sAvail", 0) for a in s.get("areas") or []}
+                mine = {k: counts.get(k, 0) for k in spec}
+                if mine != last_counts:
+                    print(f"\n[{stamp}] free seats: " + ", ".join(f"{k.title()} {v}" for k, v in mine.items())
+                          + f"  (whole show {s.get('avail')}/{s.get('total')})", flush=True)
+                else:
+                    print(f"[{stamp}] watching... " + ", ".join(f"{k.title()} {v}" for k, v in mine.items()),
+                          end="\r", flush=True)
+                enough = any(v >= args.seats for v in mine.values())
+                due = (mine != last_counts) or (time.time() - last_check > args.sw_recheck)
+                if enough and due and time.time() > hold_until:
+                    last_check = time.time()
+                    t0 = time.time()
+                    ok, msg = booker.grab_pair(cinema, s, spec)
+                    print(f"\n[{stamp}] {msg}  [{time.time() - t0:.1f}s]", flush=True)
+                    if ok:
+                        booker.bring_to_front()
+                        local_alert("Seats HELD - pay now", msg, MOVIE_PAGE, open_browser=False)
+                        for i in range(3):
+                            tg_send(f"💺 {label}\nSEATS HELD (~7 min): {msg}\n\nOpen Firefox on your Mac and press Pay now.")
+                            if i < 2:
+                                time.sleep(2)
+                        hold_until = time.time() + 8 * 60    # don't grab again while this hold runs
+                    elif msg.startswith("found"):
+                        tg_send(f"⚠️ {label}\n{msg}")
+                last_counts = mine
+        except urllib.error.HTTPError as e:
+            errors += 1
+            print(f"\n[{stamp}] District returned HTTP {e.code} (temporary); retrying", flush=True)
+            time.sleep(min(30, 5 * errors))
+        except Exception as e:
+            errors += 1
+            print(f"\n[{stamp}] error: {e}; retrying", flush=True)
+            time.sleep(min(30, 2 * errors))
+        if errors == 10:
+            tg_send(f"⚠️ Seat watch can't reach District (10 checks failed). It keeps retrying.")
+        time.sleep(args.interval + random.uniform(0, 0.3))
+
+
 # ---------------------------------------------------------------- main ----
 
 def main():
@@ -783,6 +977,17 @@ def main():
     p.add_argument("--max-minutes", type=float, default=0, help="stop after N minutes (0 = never)")
     p.add_argument("--state", default="tickets_state.json",
                    help="file that remembers seat counts across restarts (default tickets_state.json)")
+    p.add_argument("--seat-watch", action="store_true",
+                   help="watch ONE show for seats together in chosen rows, grab them, stop at the payment page")
+    p.add_argument("--sw-cinema", default="sathyam", help="seat-watch cinema (default sathyam)")
+    p.add_argument("--sw-date", default="2026-12-17", help="seat-watch date (default 2026-12-17)")
+    p.add_argument("--sw-time", default="01:10 PM", help='seat-watch show time as on District (default "01:10 PM")')
+    p.add_argument("--sw-lang", default="english", help="seat-watch language (default english)")
+    p.add_argument("--sw-format", default="infinity", help="seat-watch screen format word (default infinity)")
+    p.add_argument("--sw-rows", default="ELITE:A-I,PREMIUM:A-J",
+                   help='classes and rows to accept (default "ELITE:A-I,PREMIUM:A-J")')
+    p.add_argument("--sw-recheck", type=float, default=45,
+                   help="re-check the seat map at least this often (s) while enough seats are free (default 45)")
     p.add_argument("--telegram-setup", action="store_true",
                    help="connect your Telegram bot for alerts (one time), then exit")
     p.add_argument("--login", action="store_true",
@@ -804,6 +1009,17 @@ def main():
 
     if args.telegram_setup:
         return telegram_setup()
+    if args.seat_watch:
+        global PROFILE_DIR
+        PROFILE_DIR = SEATWATCH_PROFILE_DIR
+        if args.login:
+            login_flow()
+            return 0
+        if not os.path.isdir(PROFILE_DIR):
+            print("Seat watch uses its own Firefox. Sign in once first:\n"
+                  "  python3 tickets.py --seat-watch --login")
+            return 1
+        return seat_watch_main(args)
     if args.login:
         login_flow()
         return 0

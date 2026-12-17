@@ -7,3 +7,13 @@ By default it watches English, MS Infinity Vision 3D morning shows (before 12:00
 Alert settings come from environment variables: `NTFY_TOPIC`, `PUSHOVER_USER`, `PUSHOVER_TOKEN` and `CALLMEBOT_USER`.
 
 District blocks GitHub-hosted runners (HTTP 403), so run it on your own computer.
+
+## Seat watch (one show, seats together in chosen rows)
+
+    python3 tickets.py --seat-watch --login          # once: sign in to District in the seat-watch Firefox
+    python3 tickets.py --seat-watch --interval 5     # defaults: Sathyam, 17 Dec, 01:10 PM, English, Infinity Vision 3D,
+                                                     #           2 seats together in Elite A-I or Premium A-J
+
+When 2 seats side by side free up in those rows it selects them, presses Proceed and stops at
+"Review your booking" (it never presses Pay now), then sends a Telegram alert. Change the show with
+--sw-cinema / --sw-date / --sw-time / --sw-format and the rows with --sw-rows "ELITE:A-I,PREMIUM:A-J".
